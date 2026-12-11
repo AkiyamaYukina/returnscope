@@ -15,13 +15,19 @@ function prim(type: string, id: string, state: Obj): Obj {
 	return o;
 }
 
-/** 闭合 L 模式多边形源数组 */
-function ringSource(ring: number[], ox = 0, oy = 0): Array<string | number> {
-	const pts = ring.map((v, k) => mil(v - (k % 2 ? oy : ox)));
+/** 闭合 L 模式多边形源数组；unit 为每单位多少 mil（真机上铺铜填充结果是 10 mil 单位） */
+function ringSource(ring: number[], ox = 0, oy = 0, unit = 1): Array<string | number> {
+	const pts = ring.map((v, k) => mil(v - (k % 2 ? oy : ox)) / unit);
 	return [pts[0], pts[1], 'L', ...pts.slice(2), pts[0], pts[1]];
 }
 
-const complex = (r: Region): Obj => ({ getSource: () => [ringSource(r.outer), ...r.holes.map((h) => ringSource(h))] });
+const complex = (r: Region, unit = 1): Obj => ({ getSource: () => [ringSource(r.outer, 0, 0, unit), ...r.holes.map((h) => ringSource(h, 0, 0, unit))] });
+
+function pourBorder(regions: Region[]): Array<string | number> {
+	let bb = [Infinity, Infinity, -Infinity, -Infinity];
+	for (const r of regions) for (let k = 0; k < r.outer.length; k += 2) bb = [Math.min(bb[0], r.outer[k]), Math.min(bb[1], r.outer[k + 1]), Math.max(bb[2], r.outer[k]), Math.max(bb[3], r.outer[k + 1])];
+	return ['R', mil(bb[0] - 0.5), mil(bb[3] + 0.5), mil(bb[2] - bb[0] + 1), mil(bb[3] - bb[1] + 1), 0, 0];
+}
 
 export interface MockHost {
 	eda: Obj;
@@ -68,8 +74,9 @@ export function makeMockEda(board: BoardModel): MockHost {
 	const comps = board.components.map((c) => prim('Component', c.id, { Designator: c.designator, Layer: c.layer, X: mil(c.x), Y: mil(c.y) }));
 	const freePads = board.pads.filter((p) => !p.componentId).map(padPrim);
 	const pours = board.areas.filter((a) => a.kind === 'pour').map((a) => ({
-		...prim('Pour', a.id, { Net: a.net, Layer: a.layer, PourName: a.id }),
-		getCopperRegion: async () => ({ getState_PourFills: () => a.regions.map((r, i) => ({ id: `${a.id}_${i}`, fill: true, lineWidth: 0, path: complex(r) })) }),
+		// 边框（mil）：比填充结果外扩 0.5 mm 的矩形；填充结果按真机行为用 10 mil 单位
+		...prim('Pour', a.id, { Net: a.net, Layer: a.layer, PourName: a.id, LineWidth: 0.2, ComplexPolygon: { getSource: () => pourBorder(a.regions) } }),
+		getCopperRegion: async () => ({ getState_PourFills: () => a.regions.map((r, i) => ({ id: `${a.id}_${i}`, fill: true, lineWidth: 0, path: complex(r, 10) })) }),
 	}));
 	const fills = board.areas.filter((a) => a.kind !== 'pour').flatMap((a) => a.regions.map((r, i) => prim('Fill', `${a.id}_${i}`, { Net: a.net, Layer: a.layer, FillMode: a.kind === 'plane' ? 2 : 0, LineWidth: 0, ComplexPolygon: complex(r) })));
 

@@ -2,8 +2,7 @@
 import type { AnalyzeOptions, NetAnalysis } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import { handle, type Reply, type Request, type ScanRow } from './engine-core.ts';
-
-declare const __WORKER_SRC__: string;
+import { WORKER_SRC } from '../generated/worker-src.ts';
 
 type DistOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 type Pending = { resolve: (r: Reply) => void; reject: (e: Error) => void; onProgress?: (r: Extract<Reply, { type: 'progress' }>) => void };
@@ -15,9 +14,9 @@ export class Engine {
 	mode: 'worker' | 'main' = 'main';
 
 	constructor(useWorker = true) {
-		if (!useWorker || typeof Worker === 'undefined' || typeof __WORKER_SRC__ === 'undefined') return;
+		if (!useWorker || typeof Worker === 'undefined' || !WORKER_SRC) return;
 		try {
-			const url = URL.createObjectURL(new Blob([__WORKER_SRC__], { type: 'text/javascript' }));
+			const url = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
 			this.worker = new Worker(url);
 			this.worker.onmessage = (ev: MessageEvent<Reply>) => this.dispatch(ev.data);
 			this.worker.onerror = () => {

@@ -10,21 +10,9 @@ import { demoBoard } from '../../../core/src/demo.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
-const FREQS = [0, 1e3, 1e4, 1e5, 1e6, 1e7, Infinity];
-const FREQ_LABEL = ['DC', '1 kHz', '10 kHz', '100 kHz', '1 MHz', '10 MHz', '高频极限'];
-const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
-const KIND_LABEL: Record<string, string> = {
-	'split-crossing': '跨分割',
-	'plane-edge': '贴平面边缘',
-	'no-return-via': '换层缺回流路径',
-	'far-return-via': '回流过孔偏远',
-	'no-reference': '无参考平面',
-	'disconnected': '回流不连通',
-	'far-ground': '端点地连接偏远',
-	'unrouted': '未布通',
-};
-const SEV_LABEL = { high: '高', medium: '中', low: '低' } as const;
+import { FREQS, FREQ_LABEL, KIND_LABEL, SEV_LABEL } from '../shared/viz.ts';
 
+const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
 const hasEda = typeof eda !== 'undefined' && !!eda?.pcb_PrimitiveLine;
 

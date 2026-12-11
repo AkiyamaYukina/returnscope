@@ -3,6 +3,9 @@
  * 世界坐标 mm、Y 向上；屏幕坐标 px。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
+import { heatBitmap, buildStreamlines, SEV_COLOR, type Streamline } from '../shared/viz.ts';
+
+export { turbo, DECADES } from '../shared/viz.ts';
 
 export interface HoverInfo {
 	x: number;
@@ -15,18 +18,6 @@ export interface HoverInfo {
 
 const LAYER_COLORS: Record<number, string> = { 1: '#ff5d5d', 2: '#4ea1ff' };
 const innerColor = '#ffc857';
-const SEV_COLOR = { high: '#ff4757', medium: '#ffa502', low: '#eccc68' } as const;
-
-/** turbo 色图多项式近似 */
-export function turbo(t: number): [number, number, number] {
-	t = Math.min(1, Math.max(0, t));
-	const r = 0.1357 + t * (4.5974 - t * (42.3277 - t * (130.5887 - t * (150.5666 - t * 58.1375))));
-	const g = 0.0914 + t * (2.1856 + t * (4.8052 - t * (14.0195 - t * (4.2109 + t * 2.7747))));
-	const b = 0.1067 + t * (12.5925 - t * (60.1097 - t * (109.0745 - t * (88.5066 - t * 26.8183))));
-	return [r, g, b].map((v) => Math.round(255 * Math.min(1, Math.max(0, v)))) as [number, number, number];
-}
-
-export const DECADES = 3;
 
 export class Viewer {
 	readonly canvas: HTMLCanvasElement;
@@ -35,7 +26,7 @@ export class Viewer {
 	a: NetAnalysis | null = null;
 	plane = 0;
 	private heat: HTMLCanvasElement | null = null;
-	private streams: Array<{ pts: Float32Array; s: number }> = [];
+	private streams: Streamline[] = [];
 	scale = 10;
 	tx = 0;
 	ty = 0;
@@ -127,136 +118,23 @@ export class Viewer {
 	}
 
 	private buildHeat(): void {
-		const a = this.a;
-		const p = a?.planes[this.plane];
-		if (!a || !p) {
+		const bm = this.a ? heatBitmap(this.a, this.plane, 'panel') : null;
+		if (!bm) {
 			this.heat = null;
 			return;
 		}
-		const C = a.grid.nx - 1;
-		const R = a.grid.ny - 1;
 		const cv = document.createElement('canvas');
-		cv.width = C;
-		cv.height = R;
+		cv.width = bm.w;
+		cv.height = bm.h;
 		const g = cv.getContext('2d')!;
-		const img = g.createImageData(C, R);
-		const max = p.field.max || 1;
-		for (let j = 0; j < R; j++) {
-			for (let i = 0; i < C; i++) {
-				const c = j * C + i;
-				const o = ((R - 1 - j) * C + i) * 4;
-				if (!p.copper[c]) {
-					img.data[o] = 12;
-					img.data[o + 1] = 15;
-					img.data[o + 2] = 20;
-					img.data[o + 3] = 255;
-					continue;
-				}
-				const v = p.field.mag[c] / max;
-				const t = v > 0 ? 1 + Math.log10(v) / DECADES : 0;
-				if (t <= 0) {
-					img.data[o] = 42;
-					img.data[o + 1] = 50;
-					img.data[o + 2] = 62;
-				}
-				else {
-					const [r, gg, b] = turbo(t);
-					// 低值向铜皮底色过渡，突出主回流通道
-					const m = Math.min(1, t * 1.6);
-					img.data[o] = Math.round(42 + (r - 42) * m);
-					img.data[o + 1] = Math.round(50 + (gg - 50) * m);
-					img.data[o + 2] = Math.round(62 + (b - 62) * m);
-				}
-				img.data[o + 3] = 255;
-			}
-		}
+		const img = g.createImageData(bm.w, bm.h);
+		img.data.set(bm.data);
 		g.putImageData(img, 0, 0);
 		this.heat = cv;
 	}
 
-	/** 在单元中心场上双线性插值 */
-	private sample(x: number, y: number): [number, number, number] {
-		const a = this.a!;
-		const p = a.planes[this.plane];
-		const C = a.grid.nx - 1;
-		const R = a.grid.ny - 1;
-		const fx = (x - a.grid.x0) / a.grid.d - 0.5;
-		const fy = (y - a.grid.y0) / a.grid.d - 0.5;
-		const i = Math.floor(fx);
-		const j = Math.floor(fy);
-		if (i < 0 || j < 0 || i >= C - 1 || j >= R - 1) return [0, 0, 0];
-		const u = fx - i;
-		const v = fy - j;
-		const c00 = j * C + i;
-		const kx = (1 - u) * (1 - v) * p.field.kxr[c00] + u * (1 - v) * p.field.kxr[c00 + 1] + (1 - u) * v * p.field.kxr[c00 + C] + u * v * p.field.kxr[c00 + C + 1];
-		const ky = (1 - u) * (1 - v) * p.field.kyr[c00] + u * (1 - v) * p.field.kyr[c00 + 1] + (1 - u) * v * p.field.kyr[c00 + C] + u * v * p.field.kyr[c00 + C + 1];
-		const cu = p.copper[c00] && p.copper[c00 + 1] && p.copper[c00 + C] && p.copper[c00 + C + 1] ? 1 : 0;
-		return [kx, ky, cu];
-	}
-
-	/** 流线：在 |K| 较大处播种，沿电流方向双向积分，近邻占用格防止拥挤 */
 	private buildStreams(): void {
-		this.streams = [];
-		const a = this.a;
-		const p = a?.planes[this.plane];
-		if (!a || !p || !p.field.max) return;
-		const { x0, y0, d, nx, ny } = a.grid;
-		const C = nx - 1;
-		const R = ny - 1;
-		const max = p.field.max;
-		const sep = Math.max(3, Math.round(Math.min(C, R) / 28));
-		const occW = Math.ceil(C / sep) + 1;
-		const occ = new Uint8Array(occW * (Math.ceil(R / sep) + 1));
-		const seeds: Array<[number, number, number]> = [];
-		for (let j = 0; j < R; j += 2) {
-			for (let i = 0; i < C; i += 2) {
-				const m = p.field.mag[j * C + i] / max;
-				if (m > 0.03 && p.copper[j * C + i]) seeds.push([i, j, m]);
-			}
-		}
-		seeds.sort((s, t) => t[2] - s[2]);
-		const step = 0.5 * d;
-		for (const [i, j, m] of seeds) {
-			if (this.streams.length > 260) break;
-			const oi = Math.floor(i / sep) + Math.floor(j / sep) * occW;
-			if (occ[oi]) continue;
-			const sx0 = x0 + (i + 0.5) * d;
-			const sy0 = y0 + (j + 0.5) * d;
-			const trace = (dir: number): number[] => {
-				const pts: number[] = [];
-				let x = sx0;
-				let y = sy0;
-				for (let k = 0; k < 900; k++) {
-					const [kx, ky, cu] = this.sample(x, y);
-					const mag = Math.hypot(kx, ky);
-					if (!cu || mag < 0.01 * max) break;
-					// 中点法
-					const [kx2, ky2] = this.sample(x + (dir * step * kx) / mag / 2, y + (dir * step * ky) / mag / 2);
-					const m2 = Math.hypot(kx2, ky2) || mag;
-					x += (dir * step * kx2) / m2;
-					y += (dir * step * ky2) / m2;
-					const ci = Math.floor((x - x0) / d);
-					const cj = Math.floor((y - y0) / d);
-					if (ci < 0 || cj < 0 || ci >= C || cj >= R) break;
-					const o2 = Math.floor(ci / sep) + Math.floor(cj / sep) * occW;
-					if (k > 4 && occ[o2] === 2) break;
-					pts.push(x, y);
-				}
-				return pts;
-			};
-			const fwd = trace(1);
-			const bwd = trace(-1);
-			const pts: number[] = [];
-			for (let k = bwd.length - 2; k >= 0; k -= 2) pts.push(bwd[k], bwd[k + 1]);
-			pts.push(sx0, sy0, ...fwd);
-			if (pts.length < 12) continue;
-			for (let k = 0; k < pts.length; k += 2) {
-				const ci = Math.floor((pts[k] - x0) / d);
-				const cj = Math.floor((pts[k + 1] - y0) / d);
-				if (ci >= 0 && cj >= 0 && ci < C && cj < R) occ[Math.floor(ci / sep) + Math.floor(cj / sep) * occW] = 2;
-			}
-			this.streams.push({ pts: Float32Array.from(pts), s: m });
-		}
+		this.streams = this.a ? buildStreamlines(this.a, this.plane) : [];
 	}
 
 	draw(): void {

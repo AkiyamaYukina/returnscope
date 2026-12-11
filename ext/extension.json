@@ -3,7 +3,7 @@
 	"uuid": "7f79fd17bf7e442292356080c48c7cd0",
 	"displayName": "回流透视 ReturnScope",
 	"description": "PCB 回流电流实时仿真：在参考平面上求解准静态磁场面电流，DC→高频回流分布可视化，量化跨分割、换层缺回流过孔的附加电感 ΔL 与辐射。#嘉立创EDA AI生态热身赛",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"publisher": "AkiyamaYukina",
 	"engines": {
 		"eda": "^3.2.0"
@@ -54,6 +54,11 @@
 				"id": "returnscope-pcb",
 				"title": "回流透视",
 				"menuItems": [
+					{
+						"id": "returnscope-osd",
+						"title": "画布叠加显示（OSD）开/关",
+						"registerFn": "toggleOsd"
+					},
 					{
 						"id": "returnscope-open",
 						"title": "打开回流透视面板",

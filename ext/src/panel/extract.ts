@@ -61,7 +61,7 @@ async function copperLayers(): Promise<Array<{ id: number; name: string; plane: 
 	for (const l of layers) {
 		const id = Number(l.id);
 		const type = String(l.type);
-		const isCopperId = id === 1 || id === 2 || (id >= 15 && id <= 44);
+		const isCopperId = id === 1 || id === 2 || (id >= 15 && id <= 46);
 		if (!isCopperId || (type !== 'SIGNAL' && type !== 'PLANE') || Number(l.layerStatus) === 0) continue;
 		out.push({ id, name: l.name, plane: type === 'PLANE' });
 	}
@@ -222,21 +222,69 @@ export async function extractBoard(progress?: Progress): Promise<ExtractResult> 
 
 	progress?.('读取铺铜与填充…');
 	const areas: CopperArea[] = [];
+	// 铺铜填充结果的坐标单位与其他接口不一致：真机实测（v4.1.128）为 0.01 inch（10 mil，文件格式内部单位），
+	// 其余接口为 mil。这里不写死倍数：用"填充结果必须落在铺铜边框内"逐块判定，判不出的按多数表决。
+	interface RawPour { id: string; net: string; layer: number; name: string; border: number[] | null; fills: Array<{ src: unknown; bb: number[]; fill: boolean; lineWidth: number }>; scale: number }
+	const rawPours: RawPour[] = [];
 	for (const pour of (await attempt(() => eda.pcb_PrimitivePour.getAll())) ?? []) {
 		const layer = Number(pour.getState_Layer());
 		if (!copperIds.has(layer)) continue;
+		const borderRings = parseComplexPolygon(safe(() => pour.getState_ComplexPolygon().getSource() as unknown, null), SEG);
 		const poured = await attempt(() => pour.getCopperRegion());
+		const fills: RawPour['fills'] = [];
+		for (const f of safe(() => poured?.getState_PourFills() ?? [], [])) {
+			const src = safe(() => f.path.getSource() as unknown, null);
+			const bb = sourceBBox(src);
+			if (bb) fills.push({ src, bb, fill: f.fill !== false, lineWidth: Number(f.lineWidth) || 0 });
+		}
+		const rp: RawPour = { id: pour.getState_PrimitiveId(), net: pour.getState_Net() ?? '', layer, name: safe(() => pour.getState_PourName(), '') || pour.getState_PrimitiveId(), border: borderRings.length ? ringBBox(borderRings[0]) : null, fills, scale: Number.NaN };
+		if (rp.border && fills.length) {
+			const all = fills.reduce((b, x) => [Math.min(b[0], x.bb[0]), Math.min(b[1], x.bb[1]), Math.max(b[2], x.bb[2]), Math.max(b[3], x.bb[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+			const tol = 25;
+			const fits = (k: number): boolean => all[0] * k >= rp.border![0] - tol && all[1] * k >= rp.border![1] - tol && all[2] * k <= rp.border![2] + tol && all[3] * k <= rp.border![3] + tol;
+			const f1 = fits(1);
+			const f10 = fits(10);
+			if (f1 !== f10) rp.scale = f10 ? 10 : 1;
+		}
+		rawPours.push(rp);
+	}
+	const votes10 = rawPours.filter((p) => p.scale === 10).length;
+	const votes1 = rawPours.filter((p) => p.scale === 1).length;
+	let fallbackScale = votes1 > votes10 ? 1 : 10;
+	if (votes1 + votes10 === 0 && rawPours.some((p) => p.fills.length)) {
+		// 边框判不出（例如铺铜靠近原点时两种单位都落在边框内）：比较全部填充结果与走线/过孔/焊盘包围盒的重合度
+		let pb: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
+		for (const t of tracks) pb = ringBBox([t.x1, t.y1, t.x2, t.y2], pb);
+		for (const v of vias) pb = ringBBox([v.x, v.y], pb);
+		for (const p of pads) pb = ringBBox([p.x, p.y], pb);
+		const fb = rawPours.flatMap((p) => p.fills).reduce((b, x) => [Math.min(b[0], x.bb[0]), Math.min(b[1], x.bb[1]), Math.max(b[2], x.bb[2]), Math.max(b[3], x.bb[3])], [Infinity, Infinity, -Infinity, -Infinity]);
+		const iou = (k: number): number => {
+			const a = fb.map((v) => v * k * MIL);
+			const iw = Math.min(a[2], pb[2]) - Math.max(a[0], pb[0]);
+			const ih = Math.min(a[3], pb[3]) - Math.max(a[1], pb[1]);
+			if (!(iw > 0 && ih > 0)) return 0;
+			const uw = Math.max(a[2], pb[2]) - Math.min(a[0], pb[0]);
+			const uh = Math.max(a[3], pb[3]) - Math.min(a[1], pb[1]);
+			return (iw * ih) / (uw * uh);
+		};
+		const s1 = iou(1);
+		const s10 = iou(10);
+		fallbackScale = s1 > s10 ? 1 : 10;
+		if (s1 === 0 && s10 === 0) warnings.push('无法判定铺铜填充结果的坐标单位，按 10 mil 处理');
+	}
+	if (votes1 && votes10) warnings.push(`铺铜填充结果的坐标单位判定不一致（${votes10} 块为 10 mil，${votes1} 块为 mil）`);
+	for (const rp of rawPours) {
+		const k = Number.isNaN(rp.scale) ? fallbackScale : rp.scale;
 		const regions: Region[] = [];
 		let stroke = 0;
-		for (const f of safe(() => poured?.getState_PourFills() ?? [], [])) {
-			const r = regionFromRings(parseComplexPolygon(safe(() => f.path.getSource() as unknown, null), SEG));
-			if (!r) continue;
-			if (f.fill !== false) regions.push(r);
-			stroke = Math.max(stroke, Number(f.lineWidth) || 0);
+		for (const f of rp.fills) {
+			const rings = parseComplexPolygon(f.src, { maxSeg: SEG.maxSeg / k });
+			if (!rings.length || !f.fill) continue;
+			regions.push({ outer: rings[0].map((v) => v * k * MIL), holes: rings.slice(1).map((h) => h.map((v) => v * k * MIL)) });
+			stroke = Math.max(stroke, f.lineWidth * k);
 		}
-		const name = safe(() => pour.getState_PourName(), '') || pour.getState_PrimitiveId();
-		if (regions.length) areas.push({ id: pour.getState_PrimitiveId(), net: pour.getState_Net() ?? '', layer, regions, kind: 'pour', strokeWidth: stroke * MIL });
-		else warnings.push(`铺铜"${name}"没有填充结果（请先重建铺铜）`);
+		if (regions.length) areas.push({ id: rp.id, net: rp.net, layer: rp.layer, regions, kind: 'pour', strokeWidth: stroke * MIL });
+		else warnings.push(`铺铜"${rp.name}"没有填充结果（请先重建铺铜）`);
 	}
 	for (const fill of (await attempt(() => eda.pcb_PrimitiveFill.getAll())) ?? []) {
 		const layer = Number(fill.getState_Layer());
@@ -287,6 +335,46 @@ export async function extractBoard(progress?: Progress): Promise<ExtractResult> 
 	};
 	progress?.(`读取完成：走线 ${tracks.length}、过孔 ${vias.length}、焊盘 ${pads.length}、铜皮 ${areas.length}`);
 	return { board, warnings, ms: Date.now() - t0 };
+}
+
+/** 多边形源数组的粗略包围盒（只看数字坐标，不展开圆弧），用于判定坐标单位 */
+function sourceBBox(src: unknown): number[] | null {
+	if (!Array.isArray(src) || !src.length) return null;
+	const rings = (Array.isArray(src[0]) ? src : [src]) as Array<Array<string | number>>;
+	const bb = [Infinity, Infinity, -Infinity, -Infinity];
+	const add = (x: number, y: number): void => {
+		if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+		bb[0] = Math.min(bb[0], x);
+		bb[1] = Math.min(bb[1], y);
+		bb[2] = Math.max(bb[2], x);
+		bb[3] = Math.max(bb[3], y);
+	};
+	for (const r of rings) {
+		for (let i = 0; i < r.length;) {
+			const t = r[i];
+			if (typeof t === 'string') {
+				const u = t.toUpperCase();
+				if (u === 'R') {
+					const x = Number(r[i + 1]);
+					const y = Number(r[i + 2]);
+					add(x, y);
+					add(x + Number(r[i + 3]), y - Number(r[i + 4]));
+					break;
+				}
+				if (u === 'CIRCLE') {
+					const rad = Number(r[i + 3]);
+					add(Number(r[i + 1]) - rad, Number(r[i + 2]) - rad);
+					add(Number(r[i + 1]) + rad, Number(r[i + 2]) + rad);
+					break;
+				}
+				i += u === 'ARC' || u === 'CARC' ? 2 : 1;
+				continue;
+			}
+			add(Number(t), Number(r[i + 1]));
+			i += 2;
+		}
+	}
+	return Number.isFinite(bb[0]) ? bb : null;
 }
 
 /** 当前选中图元里的网络与走线 ID */
