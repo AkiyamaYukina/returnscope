@@ -2,11 +2,15 @@
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import { FREQ_LABEL, KIND_LABEL, SEV_COLOR, SEV_LABEL } from '../shared/viz.ts';
 
+/** color：文档层彩色热力图（查看用）；bands：装配层单色等值区域（可边看边布线） */
+export type OsdMode = 'color' | 'bands';
+
 export interface HudState {
 	net: string;
 	analysis: NetAnalysis | null;
 	plane: number;
 	freqIdx: number;
+	mode: OsdMode;
 	/** 图层透明度百分比 0..95 */
 	transparency: number;
 	busy: boolean;
@@ -18,6 +22,7 @@ export interface HudState {
 export interface HudCallbacks {
 	onFreq: (idx: number) => void;
 	onTransparency: (v: number) => void;
+	onMode: (m: OsdMode) => void;
 	onPlane: (idx: number) => void;
 	onIssue: (issue: Issue) => void;
 	onRefresh: () => void;
@@ -36,6 +41,11 @@ const CSS = `
 #returnscope-hud .rs-head select{max-width:170px;flex:0 1 auto;min-width:0}
 #returnscope-hud .rs-head button{flex:none;white-space:nowrap}
 #returnscope-hud .rs-info{color:#6e7b88;font-size:11px;white-space:nowrap}
+#returnscope-hud .rs-seg{display:flex;flex:none}
+#returnscope-hud .rs-seg button{border-radius:0;margin-left:-1px;padding:1px 8px}
+#returnscope-hud .rs-seg button:first-child{border-radius:4px 0 0 4px;margin-left:0}
+#returnscope-hud .rs-seg button:last-child{border-radius:0 4px 4px 0}
+#returnscope-hud .rs-seg button.rs-on{background:#1f6feb;border-color:#1f6feb;color:#fff}
 #returnscope-hud .rs-grow{flex:1}
 #returnscope-hud select,#returnscope-hud button{font:inherit;background:#21262d;color:#d5dde6;border:1px solid #30363d;border-radius:4px;padding:1px 6px;cursor:pointer}
 #returnscope-hud button:hover,#returnscope-hud select:hover{border-color:#58a6ff}
@@ -77,8 +87,9 @@ export class Hud {
 		this.el.innerHTML = `
 <div class="rs-row rs-head"><span class="rs-brand">回流透视</span><span class="rs-net" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
 	<select data-k="plane" title="查看哪个参考平面上的回流"></select><button data-k="refresh" title="重新读取 PCB">⟳</button><button data-k="panel" title="打开详细面板">详细</button><button data-k="close" title="关闭 OSD">✕</button></div>
-<div class="rs-row"><label title="从 DC 到高频，回流从电阻最小路径收拢到电感最小路径">频率 <input type="range" data-k="freq" min="0" max="${FREQ_LABEL.length - 1}" step="1"><b data-k="freqLabel"></b></label>
-	<label title="叠加图形所在图层（顶层装配层）的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
+<div class="rs-row"><span class="rs-seg"><button data-k="modeColor" title="彩色热力图，画在文档层上。查看期间当前层会切到文档层，不能布线">彩色查看</button><button data-k="modeBands" title="单色等值区域，画在顶层装配层上。不改变当前层，可以边看边布线">编辑显示</button></span>
+	<label title="从 DC 到高频，回流从电阻最小路径收拢到电感最小路径">频率 <input type="range" data-k="freq" min="0" max="${FREQ_LABEL.length - 1}" step="1"><b data-k="freqLabel"></b></label>
+</div><div class="rs-row"><label title="叠加图形所在图层的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
 <div class="rs-row rs-metrics" data-k="metrics"></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues" style="display:none"></div>`;
@@ -89,6 +100,8 @@ export class Hud {
 			q('tLabel').textContent = `${(e.target as HTMLInputElement).value}%`;
 		});
 		q<HTMLSelectElement>('plane').addEventListener('change', (e) => cb.onPlane(Number((e.target as HTMLSelectElement).value)));
+		q('modeColor').addEventListener('click', () => cb.onMode('color'));
+		q('modeBands').addEventListener('click', () => cb.onMode('bands'));
 		q('refresh').addEventListener('click', () => cb.onRefresh());
 		q('panel').addEventListener('click', () => cb.onPanel());
 		q('close').addEventListener('click', () => cb.onClose());
@@ -144,6 +157,8 @@ export class Hud {
 		q<HTMLInputElement>('transparency').value = String(s.transparency);
 		q('tLabel').textContent = `${s.transparency}%`;
 		q('info').textContent = s.drawInfo;
+		q('modeColor').classList.toggle('rs-on', s.mode === 'color');
+		q('modeBands').classList.toggle('rs-on', s.mode === 'bands');
 		const a = s.analysis;
 		const key = a ? `${a.net}|${a.freq}|${a.planes.map((p) => p.name).join(',')}|${s.plane}|${a.issues.length}|${a.metrics.deltaLnH}` : 'none';
 		if (key !== this.lastKey) {

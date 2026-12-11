@@ -16,6 +16,18 @@ export function turbo(t: number): [number, number, number] {
 	return [r, g, b].map((v) => Math.round(255 * Math.min(1, Math.max(0, v)))) as [number, number, number];
 }
 
+/**
+ * OSD 用色标：u∈[0,1] 依次为 青 → 绿 → 黄 → 橙 → 白热。
+ * 板子的铜皮多为红/蓝色，turbo 顶端的暗红在红色铜皮上不显眼，所以最强处改为最亮。
+ */
+export function osdColor(u: number): [number, number, number] {
+	u = Math.min(1, Math.max(0, u));
+	const [r, g, b] = turbo(0.27 + 0.56 * Math.min(u, 0.82) / 0.82);
+	if (u <= 0.82) return [r, g, b];
+	const w = ((u - 0.82) / 0.18) * 0.9;
+	return [Math.round(r + (255 - r) * w), Math.round(g + (255 - g) * w), Math.round(b + (255 - b) * w)];
+}
+
 export interface HeatBitmap {
 	/** 宽高 = 单元数；第 0 行是 y 最大的一行（屏幕朝上） */
 	w: number;
@@ -96,14 +108,14 @@ export function heatBitmap(a: NetAnalysis, plane: number, mode: 'panel' | 'osd')
 				data[o] = 6;
 				data[o + 1] = 8;
 				data[o + 2] = 12;
-				data[o + 3] = n > 0.5 ? Math.round(190 * Math.min(1, (n - 0.5) / 0.3)) : 0;
+				data[o + 3] = n > 0.5 ? Math.round(120 * Math.min(1, (n - 0.5) / 0.3)) : 0;
 				continue;
 			}
-			const [r, g, b] = turbo(t);
+			// 只显示峰值约 1.6% 以上的回流（弱电流区域保持透明，不遮挡 PCB），到峰值 ~13% 时完全不透明
+			const [r, g, b] = osdColor((t - 0.4) / 0.6);
 			data[o] = r;
 			data[o + 1] = g;
 			data[o + 2] = b;
-			// 只显示峰值约 1.6% 以上的回流（弱电流区域保持透明，不遮挡 PCB），到峰值 ~13% 时完全不透明
 			data[o + 3] = t <= 0.4 ? 0 : Math.round(255 * Math.min(1, (t - 0.4) / 0.3));
 		}
 	}

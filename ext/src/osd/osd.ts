@@ -1,6 +1,7 @@
 /**
- * OSD 控制器：跟随画布选中的走线，后台求解回流分布，并把结果画成 PCB 上的原生图形（见 native.ts）。
- * 显示由编辑器自己的引擎完成，缩放/平移没有额外开销。
+ * OSD 控制器：跟随画布选中的走线，后台求解回流分布，并把结果画到 PCB 上。两种显示方式，都由编辑器原生渲染：
+ *   - 彩色查看（image.ts）：文档层上的一张带透明度的彩色热力图；查看期间当前层是文档层
+ *   - 编辑显示（native.ts）：顶层装配层上的单色嵌套等值区域；不改变当前层，可以边看边布线
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
@@ -8,7 +9,8 @@ import { Engine } from '../panel/engine.ts';
 import { extractBoard, readSelection, locate } from '../panel/extract.ts';
 import { FREQS } from '../shared/viz.ts';
 import { NativeLayer } from './native.ts';
-import { Hud, type HudState } from './hud.ts';
+import { ImageLayer } from './image.ts';
+import { Hud, type HudState, type OsdMode } from './hud.ts';
 
 const EVT_SELECT = 'returnscope-osd-select';
 const EVT_CHANGE = 'returnscope-osd-change';
@@ -32,7 +34,9 @@ function findPcbFrame(): HTMLIFrameElement | null {
 export class Osd {
 	enabled = false;
 	readonly native = new NativeLayer();
+	readonly image = new ImageLayer();
 	private hud: Hud | null = null;
+	private switching: Promise<void> = Promise.resolve();
 	private engine: Engine | null = null;
 	private opts: OsdOptions;
 	private board: BoardModel | null = null;
@@ -46,7 +50,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, transparency: 45, busy: false, message: '', drawInfo: '' };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'color', transparency: 20, busy: false, message: '', drawInfo: '' };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -57,8 +61,7 @@ export class Osd {
 		const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
 		if (!doc || Number(doc.documentType) !== 3) return { ok: false, reason: '请先打开并切换到一个 PCB 文档' };
 		this.engine ??= new Engine(true);
-		this.native.transparency = this.state.transparency;
-		await this.native.begin();
+		await this.beginRenderer(this.state.mode);
 		this.hud = new Hud({
 			onFreq: (i) => {
 				this.state.freqIdx = i;
@@ -66,9 +69,10 @@ export class Osd {
 			},
 			onTransparency: (v) => {
 				this.state.transparency = v;
-				void this.native.setTransparency(v);
+				void (this.state.mode === 'color' ? this.image.setTransparency(v) : this.native.setTransparency(v));
 				this.render();
 			},
+			onMode: (m) => void this.setMode(m),
 			onPlane: (i) => {
 				this.state.plane = i;
 				void this.draw();
@@ -107,7 +111,36 @@ export class Osd {
 		}
 		this.hud?.unmount();
 		this.hud = null;
+		await this.switching;
 		await this.native.end();
+		await this.image.end();
+	}
+
+	private async beginRenderer(mode: OsdMode): Promise<void> {
+		if (mode === 'color') {
+			this.image.transparency = this.state.transparency;
+			await this.image.begin();
+		}
+		else {
+			this.native.transparency = this.state.transparency;
+			await this.native.begin();
+		}
+	}
+
+	/** 切换显示方式：先收掉当前的，再开另一种并重画 */
+	setMode(mode: OsdMode): Promise<void> {
+		this.switching = this.switching.then(async () => {
+			if (!this.enabled || mode === this.state.mode) return;
+			if (this.state.mode === 'color') await this.image.end();
+			else await this.native.end();
+			this.state.mode = mode;
+			// 两种方式的图层不同，透明度各用合适的默认值
+			this.state.transparency = mode === 'color' ? 20 : 45;
+			await this.beginRenderer(mode);
+			this.render();
+			await this.draw();
+		});
+		return this.switching;
 	}
 
 	async toggle(): Promise<{ ok: boolean; reason?: string }> {
@@ -120,8 +153,13 @@ export class Osd {
 
 	/** 由自己画图引起的图元变化不算"用户改板" */
 	private isOwnChange(props: unknown): boolean {
-		if (Date.now() - this.native.lastChange < 1500) return true;
-		if (Array.isArray(props)) return props.every((p) => p && this.native.own.has(String((p as { primitiveId?: string }).primitiveId)));
+		if (Date.now() - Math.max(this.native.lastChange, this.image.lastChange) < 1500) return true;
+		if (Array.isArray(props)) {
+			return props.every((p) => {
+				const id = String((p as { primitiveId?: string })?.primitiveId);
+				return this.native.own.has(id) || this.image.own.has(id);
+			});
+		}
 		return false;
 	}
 
@@ -246,11 +284,17 @@ export class Osd {
 		await this.draw();
 	}
 
-	/** 把当前分析结果画到装配层上 */
+	/** 把当前分析结果画到 PCB 上 */
 	private async draw(): Promise<void> {
 		if (!this.enabled) return;
-		const s = await this.native.show(this.analysis, this.state.plane);
-		this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
+		if (this.state.mode === 'color') {
+			const s = await this.image.show(this.analysis, this.state.plane);
+			this.state.drawInfo = this.analysis && s.width ? `${s.width}×${s.height} · ${s.kb} KB · ${s.ms.toFixed(0)} ms` : '';
+		}
+		else {
+			const s = await this.native.show(this.analysis, this.state.plane);
+			this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
+		}
 		this.render();
 	}
 
