@@ -57,3 +57,19 @@ test('MOSI 贴铺铜边缘；GOOD 对照无高危问题', () => {
 	assert.ok(!good.issues.some((i) => i.severity === 'high'));
 	assert.ok(Math.abs(good.metrics.deltaLnH!) < 0.3, '对照走线 ΔL 应接近 0');
 });
+
+test('参考平面被完全分割：回流不连通时不给 ΔL 数值', () => {
+	// 把 L2 GND 从开槽处一分为二（贯穿上下板边），CLK 的源端与受端落在两块互不相连的铜皮上
+	const b = demoBoard();
+	const gnd = b.areas.find((a) => a.net === 'GND')!;
+	const antipads = gnd.regions[0].holes.slice(1);
+	const centerX = (ring: number[]): number => ring.filter((_, i) => i % 2 === 0).reduce((s, v) => s + v, 0) / (ring.length / 2);
+	const half = (x0: number, x1: number) => ({ outer: [x0, 0.5, x1, 0.5, x1, 29.5, x0, 29.5], holes: antipads.filter((h) => centerX(h) > x0 && centerX(h) < x1) });
+	gnd.regions = [half(0.5, 19.75), half(20.25, 39.5)];
+	const r = analyzeNet(b, 'CLK');
+	console.log(`  完全分割：${fmt(r)}；警告：${r.warnings.join('；')}`);
+	assert.ok(r.issues.some((i) => i.kind === 'disconnected' && i.severity === 'high'), '应报回流不连通');
+	assert.equal(r.metrics.deltaLnH, undefined, '回流不连通时 ΔL 不可比，不应给出数值（真机上曾出现负值）');
+	assert.equal(r.metrics.loopAreaMm2, undefined, '回流通路不完整时环路面积也不可比');
+	assert.ok(r.warnings.some((w) => w.includes('不可比')), '应提示 ΔL 不可比');
+});

@@ -768,7 +768,16 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const mvec = magneticMoment(grid, hf.planes, pathsAct, closures, cx, cy);
 	metrics.loopAreaMm2 = Math.hypot(...mvec) / Math.abs(I) / (M * M);
 	metrics.emi100MHzPerMa = dBuV(loopEField(100e6, (metrics.loopAreaMm2 * M * M) * 1e-3));
-	if (opts.computeDeltaL !== false && hf.planes.length && entry?.deltaL !== undefined && reuse) metrics.deltaLnH = entry.deltaL;
+	// 有参考平面被剔除（注入点附近没有铜皮，或源/受端落在互不相连的铜块上）时，真实回流经电容或其他层绕行，
+	// 模型里没有这条通路，算出的 ΔL 与理想参考不可比（真机上会出现负值），不给数值
+	const dropped = failed.length > 0 || badPlanes.length > 0;
+	if (dropped) {
+		warnings.push('有参考平面上的回流不连通，ΔL 与环路面积不可比，未给出数值');
+		metrics.deltaLnH = undefined;
+		metrics.loopAreaMm2 = undefined;
+		metrics.emi100MHzPerMa = undefined;
+	}
+	else if (opts.computeDeltaL !== false && hf.planes.length && entry?.deltaL !== undefined && reuse) metrics.deltaLnH = entry.deltaL;
 	else if (opts.computeDeltaL !== false && hf.planes.length) {
 		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I);
 		const ideal = buildPlanes(true);
