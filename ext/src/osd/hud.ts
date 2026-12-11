@@ -1,5 +1,6 @@
 /** OSD 悬浮控制条：网络、参考平面、显示方式、频率、透明度、动画、指标读数、问题列表。可拖动。回流图形见 overlay.ts / image.ts / native.ts。 */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
+import type { FixReport } from '../panel/engine-core.ts';
 import { FREQ_LABEL, KIND_LABEL, SEV_COLOR, SEV_LABEL } from '../shared/viz.ts';
 
 /** overlay：画布正上方的叠加层（默认）；color：文档层彩色热力图图片；bands：装配层单色等值区域 */
@@ -19,6 +20,8 @@ export interface HudState {
 	message: string;
 	/** 绘制统计（图形数、耗时） */
 	drawInfo: string;
+	/** 修复建议：当前网络有换层类问题时可用 */
+	fix: { available: boolean; busy: boolean; report: FixReport | null; preview: boolean };
 }
 
 export interface HudCallbacks {
@@ -26,6 +29,8 @@ export interface HudCallbacks {
 	onTransparency: (v: number) => void;
 	onMode: (m: OsdMode) => void;
 	onAnimate: (on: boolean) => void;
+	onFix: () => void;
+	onFixPreview: (on: boolean) => void;
 	onPlane: (idx: number) => void;
 	onIssue: (issue: Issue) => void;
 	onRefresh: () => void;
@@ -63,6 +68,11 @@ const CSS = `
 #returnscope-hud .rs-issue:hover{background:#18202a}
 #returnscope-hud .rs-sev{flex:none;width:17px;height:17px;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#111;font-size:10px;margin-top:1px}
 #returnscope-hud .rs-msg{color:#8b98a5;padding:0 10px 5px;white-space:normal}
+#returnscope-hud .rs-fix{border-top:1px solid #262e38}
+#returnscope-hud .rs-fix button{border-color:#2ea043;color:#7ee787}
+#returnscope-hud .rs-fix button:disabled{opacity:.6;cursor:default}
+#returnscope-hud .rs-fixinfo{color:#9aa7b4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:0 1 auto}
+#returnscope-hud .rs-fixinfo b{color:#39ff88}
 #returnscope-hud .rs-spin{width:11px;height:11px;border:2px solid #58a6ff;border-top-color:transparent;border-radius:50%;animation:rs-spin .8s linear infinite;display:inline-block}
 @keyframes rs-spin{to{transform:rotate(360deg)}}
 `;
@@ -94,6 +104,7 @@ export class Hud {
 	<label title="从 DC 到高频，回流从电阻最小路径收拢到电感最小路径">频率 <input type="range" data-k="freq" min="0" max="${FREQ_LABEL.length - 1}" step="1"><b data-k="freqLabel"></b></label>
 </div><div class="rs-row"><label title="叠加图形所在图层的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><label data-k="animWrap" title="流线上的短划沿回流方向流动">动画 <input type="checkbox" data-k="animate"></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
 <div class="rs-row rs-metrics" data-k="metrics"></div>
+<div class="rs-row rs-fix" data-k="fixRow" style="display:none"><button data-k="fix" title="在换层过孔附近搜索满足间距的位置，补去耦电容或缝合过孔，并用求解器复算 ΔL">修复建议</button><span class="rs-fixinfo" data-k="fixInfo"></span><span class="rs-grow"></span><label data-k="fixPrevWrap" title="叠加层显示补上之后的回流分布">预览修复后 <input type="checkbox" data-k="fixPreview"></label></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues" style="display:none"></div>`;
 		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
@@ -106,6 +117,8 @@ export class Hud {
 		q('modeOverlay').addEventListener('click', () => cb.onMode('overlay'));
 		q('modeColor').addEventListener('click', () => cb.onMode('color'));
 		q<HTMLInputElement>('animate').addEventListener('change', (e) => cb.onAnimate((e.target as HTMLInputElement).checked));
+		q('fix').addEventListener('click', () => cb.onFix());
+		q<HTMLInputElement>('fixPreview').addEventListener('change', (e) => cb.onFixPreview((e.target as HTMLInputElement).checked));
 		q('modeBands').addEventListener('click', () => cb.onMode('bands'));
 		q('refresh').addEventListener('click', () => cb.onRefresh());
 		q('panel').addEventListener('click', () => cb.onPanel());
@@ -179,6 +192,31 @@ export class Hud {
 		}
 		q('msg').textContent = s.message;
 		q('msg').style.display = s.message ? '' : 'none';
+		this.renderFix(s);
+	}
+
+	private renderFix(s: HudState): void {
+		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
+		const fx = s.fix;
+		q('fixRow').style.display = s.analysis && (fx.available || fx.report || fx.busy) ? '' : 'none';
+		const btn = q<HTMLButtonElement>('fix');
+		btn.disabled = fx.busy || !s.analysis;
+		btn.textContent = fx.busy ? '搜索中…' : fx.report ? '重新搜索' : '修复建议';
+		const r = fx.report;
+		const f2 = (v: number | undefined): string => (v === undefined ? '—' : v.toFixed(2));
+		let info: string;
+		if (r) {
+			const caps = r.fixes.filter((f) => f.kind === 'cap').length;
+			const vias = r.fixes.filter((f) => f.kind === 'via').length;
+			const what = [caps ? `${caps} 颗电容` : '', vias ? `${vias} 个过孔` : ''].filter(Boolean).join('、');
+			info = r.fixes.length ? `补 <b>${what}</b>：ΔL ${f2(r.before)} → <b>${f2(r.after)}</b> nH` : `没找到能改善的位置${r.skipped[0] ? `（${esc(r.skipped[0].reason)}）` : ''}`;
+			if (r.fixes.length && r.skipped.length) info += ` · ${r.skipped.length} 处没找到`;
+		}
+		else info = fx.busy ? '正在换层过孔附近搜索…' : '换层处回流转移不畅，可自动找位置';
+		q('fixInfo').innerHTML = info;
+		q('fixInfo').title = r ? r.fixes.map((f, i) => `${i + 1}. ${f.kind === 'cap' ? `电容 ${f.at.nets.join('–')}` : `${f.at.nets[0]} 过孔`}，距换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f.deltaLBefore.toFixed(2)} → ${f.deltaLAfter.toFixed(2)} nH`).join('\n') : '';
+		q('fixPrevWrap').style.display = r && r.fixes.length ? '' : 'none';
+		q<HTMLInputElement>('fixPreview').checked = fx.preview;
 	}
 
 	private renderMetrics(a: NetAnalysis | null): void {

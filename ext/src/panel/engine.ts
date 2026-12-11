@@ -1,7 +1,8 @@
 /** 计算引擎：优先用内联 Blob Worker；被 CSP 等拦截时回退到主线程（逐网络让出事件循环） */
 import type { AnalyzeOptions, NetAnalysis } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
-import { handle, type Reply, type Request, type ScanRow } from './engine-core.ts';
+import { handle, type FixReport, type Reply, type Request, type ScanRow } from './engine-core.ts';
+import type { OptimizeOptions } from '../../../core/src/optimize.ts';
 import { WORKER_SRC } from '../generated/worker-src.ts';
 
 type DistOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -84,6 +85,16 @@ export class Engine {
 		});
 		if (r.type !== 'result') throw new Error('分析失败');
 		return r.result;
+	}
+
+	/** 修复建议：在后台搜索补电容/缝合过孔的位置并复算 ΔL（一个网络约 1–4 s） */
+	async optimize(net: string, opts: OptimizeOptions): Promise<FixReport> {
+		const r = await this.retry(async () => {
+			if (!this.worker && this.lastBoard && this.mode === 'main') await this.call({ type: 'setBoard', board: this.lastBoard });
+			return this.call({ type: 'optimize', net, opts });
+		});
+		if (r.type !== 'fixResult') throw new Error('修复建议失败');
+		return r.report;
 	}
 
 	async scan(opts: AnalyzeOptions, onProgress: (done: number, total: number, net: string, row?: ScanRow) => void, nets?: string[]): Promise<ScanRow[]> {

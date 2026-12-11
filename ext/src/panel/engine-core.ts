@@ -1,9 +1,22 @@
 /**
  * 计算协议（Worker 内与主线程回退共用）。
- *  setBoard → 缓存板模型并返回网络列表；analyze → 单网络分析；scan → 全板扫描（带进度）
+ *  setBoard → 缓存板模型并返回网络列表；analyze → 单网络分析；scan → 全板扫描（带进度）；
+ *  optimize → 修复建议（补电容/缝合过孔并复算 ΔL），附带修复后的分析结果供预览
  */
 import { analyzeNet, listSignalNets, type AnalyzeOptions, type NetAnalysis } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
+import { optimizeNet, type Fix, type OptimizeOptions, type OptimizeResult } from '../../../core/src/optimize.ts';
+
+export interface FixReport {
+	net: string;
+	before?: number;
+	after?: number;
+	fixes: Fix[];
+	skipped: OptimizeResult['skipped'];
+	/** 修复后的分析结果（按请求的频率） */
+	analysis: NetAnalysis;
+	ms: number;
+}
 
 export interface ScanRow {
 	net: string;
@@ -21,13 +34,15 @@ export interface ScanRow {
 export type Request =
 	| { type: 'setBoard'; id: number; board: BoardModel }
 	| { type: 'analyze'; id: number; net: string; opts: AnalyzeOptions }
-	| { type: 'scan'; id: number; nets?: string[]; opts: AnalyzeOptions };
+	| { type: 'scan'; id: number; nets?: string[]; opts: AnalyzeOptions }
+	| { type: 'optimize'; id: number; net: string; opts: OptimizeOptions };
 
 export type Reply =
 	| { type: 'ok'; id: number; nets: string[] }
 	| { type: 'result'; id: number; result: NetAnalysis }
 	| { type: 'progress'; id: number; done: number; total: number; net: string; row?: ScanRow }
 	| { type: 'scanResult'; id: number; rows: ScanRow[] }
+	| { type: 'fixResult'; id: number; report: FixReport }
 	| { type: 'error'; id: number; message: string };
 
 let board: BoardModel | null = null;
@@ -53,6 +68,15 @@ export async function handle(m: Request, post: (r: Reply, transfer?: ArrayBuffer
 			if (!board) throw new Error('尚未载入板子');
 			const result = analyzeNet(board, m.net, { ...m.opts, cache });
 			post({ type: 'result', id: m.id, result }, transferablesOf(result));
+		}
+		else if (m.type === 'optimize') {
+			if (!board) throw new Error('尚未载入板子');
+			const r = optimizeNet(board, m.net, m.opts);
+			// 修复本身按高频极限评估；预览用请求的频率重算一次
+			const freq = m.opts.freq ?? Infinity;
+			const analysis = Number.isFinite(freq) ? analyzeNet(r.board, m.net, { ...m.opts, freq }) : r.analysis;
+			const report: FixReport = { net: m.net, before: r.before, after: r.after, fixes: r.fixes, skipped: r.skipped, analysis, ms: r.ms };
+			post({ type: 'fixResult', id: m.id, report }, transferablesOf(analysis));
 		}
 		else if (m.type === 'scan') {
 			if (!board) throw new Error('尚未载入板子');

@@ -7,6 +7,7 @@
 import type { NetAnalysis } from '../../../core/src/analyze.ts';
 import { heatBitmap, buildStreamlines, SEV_COLOR, type Streamline } from '../shared/viz.ts';
 import { sameXf, type PcbView, type ViewXf } from './view.ts';
+import type { Fix } from '../../../core/src/optimize.ts';
 
 export interface OverlayStats {
 	/** 最近一次重画耗时（ms） */
@@ -39,6 +40,7 @@ export class Overlay {
 	private sizeKey = '';
 	private dpr = 1;
 	private draws: number[] = [];
+	private fixes: Fix[] = [];
 
 	constructor(view: PcbView) {
 		this.view = view;
@@ -96,6 +98,12 @@ export class Overlay {
 	}
 
 	invalidate(): void {
+		this.dirty = true;
+	}
+
+	/** 修复建议的虚影（建议补的电容 / 过孔位置） */
+	setFixes(f: Fix[] | null): void {
+		this.fixes = f ?? [];
 		this.dirty = true;
 	}
 
@@ -277,5 +285,63 @@ export class Overlay {
 			ctx.fillText(String(i + 1), px, py + 0.5);
 		});
 		ctx.globalAlpha = 1;
+		if (this.fixes.length) this.paintFixes(S, pxPerMm);
+	}
+
+	/** 建议补的电容 / 过孔：亮绿色虚线外形，缩得很小时外加一个定位圈 */
+	private paintFixes(S: (x: number, y: number) => [number, number], pxPerMm: number): void {
+		const { ctx } = this;
+		const GREEN = '#39ff88';
+		const poly = (pts: Array<[number, number]>): void => {
+			ctx.beginPath();
+			pts.forEach(([x, y], k) => {
+				const [px, py] = S(x, y);
+				if (k) ctx.lineTo(px, py);
+				else ctx.moveTo(px, py);
+			});
+			ctx.closePath();
+		};
+		const rect = (cx: number, cy: number, w: number, h: number, deg: number): Array<[number, number]> => {
+			const c = Math.cos((deg * Math.PI) / 180);
+			const s = Math.sin((deg * Math.PI) / 180);
+			return [[-w / 2, -h / 2], [w / 2, -h / 2], [w / 2, h / 2], [-w / 2, h / 2]].map(([u, v]) => [cx + u * c - v * s, cy + u * s + v * c] as [number, number]);
+		};
+		ctx.lineWidth = 1.5;
+		for (const f of this.fixes) {
+			const [cx, cy] = S(f.x, f.y);
+			ctx.setLineDash([]);
+			ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+			ctx.lineWidth = 3;
+			const ring = Math.max(10, 1.4 * pxPerMm);
+			ctx.beginPath();
+			ctx.arc(cx, cy, ring, 0, Math.PI * 2);
+			ctx.stroke();
+			ctx.strokeStyle = GREEN;
+			ctx.lineWidth = 1.5;
+			ctx.setLineDash([4, 3]);
+			ctx.stroke();
+			ctx.setLineDash([]);
+			if (f.kind === 'cap') {
+				for (const p of f.pads) {
+					poly(rect(p.x, p.y, 0.6, 0.5, f.rotation));
+					ctx.fillStyle = 'rgba(57,255,136,0.35)';
+					ctx.fill();
+					ctx.strokeStyle = GREEN;
+					ctx.stroke();
+				}
+				poly(rect(f.x, f.y, 1.0, 0.5, f.rotation));
+				ctx.fillStyle = 'rgba(57,255,136,0.18)';
+				ctx.fill();
+			}
+			for (const v of f.kind === 'via' ? [f] : f.vias) {
+				const [px, py] = S(v.x, v.y);
+				ctx.beginPath();
+				ctx.arc(px, py, Math.max(2.5, (v.diameter / 2) * pxPerMm), 0, Math.PI * 2);
+				ctx.fillStyle = 'rgba(57,255,136,0.35)';
+				ctx.fill();
+				ctx.strokeStyle = GREEN;
+				ctx.stroke();
+			}
+		}
 	}
 }

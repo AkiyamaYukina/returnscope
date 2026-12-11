@@ -56,7 +56,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, busy: false, message: '', drawInfo: '' };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false } };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -71,7 +71,13 @@ export class Osd {
 		this.hud = new Hud({
 			onFreq: (i) => {
 				this.state.freqIdx = i;
+				this.clearFix();
 				void this.analyze();
+			},
+			onFix: () => void this.suggestFixes(),
+			onFixPreview: (on) => {
+				this.state.fix.preview = on;
+				void this.draw();
 			},
 			onTransparency: (v) => {
 				this.state.transparency = v;
@@ -169,7 +175,8 @@ export class Osd {
 		this.overlay.opacity = 1 - this.state.transparency / 100;
 		this.overlay.animate = this.state.animate;
 		this.overlay.mount();
-		this.overlay.set(this.analysis, this.state.plane);
+		this.overlay.set(this.shown(), this.state.plane);
+		this.overlay.setFixes(this.state.fix.report?.fixes ?? null);
 		return true;
 	}
 
@@ -278,6 +285,7 @@ export class Osd {
 			this.version++;
 			this.cache.clear();
 			this.nets = await this.engine.setBoard(r.board);
+			this.clearFix();
 			this.planeNets = new Set(r.board.areas.map((a) => a.net));
 			if (r.warnings.length) this.state.message = `⚠ ${r.warnings.join('；')}`;
 		}
@@ -338,8 +346,10 @@ export class Osd {
 			return;
 		}
 		const sameNet = this.analysis?.net === a.net;
+		if (!sameNet) this.clearFix();
 		this.analysis = a;
 		this.state.analysis = a;
+		this.state.fix.available = a.issues.some((i) => i.kind === 'no-return-via' || i.kind === 'far-return-via');
 		if (!sameNet || this.state.plane >= a.planes.length) {
 			let best = 0;
 			a.planes.forEach((p, i) => {
@@ -354,19 +364,54 @@ export class Osd {
 		await this.draw();
 	}
 
+	private clearFix(): void {
+		this.state.fix = { available: false, busy: false, report: null, preview: false };
+		this.overlay?.setFixes(null);
+	}
+
+	/** 修复建议：后台搜索补电容/缝合过孔的位置并复算 ΔL，结果以虚影显示，可预览修复后的回流分布（不改工程） */
+	async suggestFixes(): Promise<void> {
+		if (!this.engine || !this.state.net || this.state.fix.busy) return;
+		const net = this.state.net;
+		const fi = this.state.freqIdx;
+		this.state.fix.busy = true;
+		this.render();
+		try {
+			const report = await this.engine.optimize(net, { freq: FREQS[fi], maxNodes: this.opts.maxNodes ?? 128 });
+			if (this.state.net !== net || this.state.freqIdx !== fi) return;
+			this.state.fix.report = report;
+			this.state.fix.preview = report.fixes.length > 0;
+		}
+		catch (e) {
+			this.state.message = `修复建议失败：${(e as Error).message}`;
+		}
+		finally {
+			this.state.fix.busy = false;
+		}
+		await this.draw();
+	}
+
+	/** 叠加层上显示的分析：预览修复后时用修复后的结果 */
+	private shown(): NetAnalysis | null {
+		const r = this.state.fix.report;
+		return this.state.fix.preview && r && r.net === this.analysis?.net ? r.analysis : this.analysis;
+	}
+
 	/** 把当前分析结果画到 PCB 上 */
 	private async draw(): Promise<void> {
 		if (!this.enabled) return;
+		const a = this.shown();
 		if (this.state.mode === 'overlay') {
-			this.overlay?.set(this.analysis, this.state.plane);
+			this.overlay?.set(a, this.state.plane);
+			this.overlay?.setFixes(this.state.fix.report?.fixes ?? null);
 			this.state.drawInfo = this.analysis ? this.overlayInfo() : '';
 		}
 		else if (this.state.mode === 'color') {
-			const s = await this.image.show(this.analysis, this.state.plane);
+			const s = await this.image.show(a, this.state.plane);
 			this.state.drawInfo = this.analysis && s.width ? `${s.width}×${s.height} · ${s.kb} KB · ${s.ms.toFixed(0)} ms` : '';
 		}
 		else {
-			const s = await this.native.show(this.analysis, this.state.plane);
+			const s = await this.native.show(a, this.state.plane);
 			this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
 		}
 		this.render();
