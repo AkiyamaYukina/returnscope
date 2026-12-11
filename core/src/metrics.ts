@@ -129,9 +129,10 @@ export function magneticMoment(
 
 /**
  * 磁能相关的回路电感项（高频极限，实数解）：
- *   Lplane = (2/I²)·[ Σ_t Σ_i E(t,p_i) + ½ Σ_i Σ_j E(p_i,p_j) ]
+ *   L = (2/I²)·[ ½ Σ_t Σ_t' E(t,t') + Σ_t Σ_i E(t,p_i) + ½ Σ_i Σ_j E(p_i,p_j) ]
  *   E(a,b) = (μ0/4π)·d²·Σ_e a_e·(K_{|za−zb|} ∗ b)_e   （x、y 两族边分别计算）
- * 走线自感项不含在内；用同一网格下"理想参考平面"的 Lplane 相减即得附加电感 ΔL。
+ * 走线项按同一网格离散（细丝的方格平均自感），只用于与"理想参考平面"同网格解相减得附加电感 ΔL；
+ * 竖直过孔电流与水平电流无互感，不在此项内。
  * 内积用 Parseval 在频域完成，只需正变换。
  */
 export function planeInductanceTerm(ctx: SolverContext, planes: PlaneSolution[], paths: CurrentPath[], current: number): number {
@@ -173,6 +174,7 @@ export function planeInductanceTerm(ctx: SolverContext, planes: PlaneSolution[],
 		return ((MU0 / (4 * Math.PI)) * d * d * s) / MM;
 	};
 	let W = 0;
+	for (const a of ts) for (const b of ts) W += 0.5 * E(a, b);
 	for (const t of ts) for (const p of ps) W += E(t, p);
 	for (const a of ps) for (const b of ps) W += 0.5 * E(a, b);
 	return (2 * W) / (current * current);

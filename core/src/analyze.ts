@@ -1,0 +1,891 @@
+/**
+ * 板级回流分析流水线：BoardModel + 网络名 → 回流电流分布、指标与问题清单。
+ * 板模型单位 mm；求解器内部单位 m。
+ */
+import type { BoardModel, CopperLayer, Pad, Region, Track } from './board.ts';
+import { LAYER_MULTI } from './board.ts';
+import { makeGrid, type Grid } from './grid.ts';
+import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution } from './solver.ts';
+import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
+import { fillRegion, fillDisk, fillCapsule, fillRings, nearestSet } from './raster.ts';
+import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
+
+const M = 1e-3; // mm → m
+
+export interface AnalyzeOptions {
+	/** Hz；Infinity = 高频（纯电感）极限，0 = 直流 */
+	freq?: number;
+	/** 网格长边最大节点数（默认 128） */
+	maxNodes?: number;
+	/** 每个介质厚度至少几个网格（默认 3，受 maxNodes 限制） */
+	cellsPerH?: number;
+	/** 信号电流（A），默认 1 */
+	current?: number;
+	/** 指定驱动端焊盘 */
+	driverPadId?: string;
+	/** 计算附加电感 ΔL（需要额外一次理想平面求解），默认 true */
+	computeDeltaL?: boolean;
+	/** 端点就近地连接搜索半径（mm），默认 3 */
+	terminalRadius?: number;
+	/** 换层回流转移搜索半径（mm），默认 5 */
+	transferRadius?: number;
+	/** 只分析这些走线（例如画布中选中的） */
+	trackIds?: string[];
+}
+
+export type IssueKind = 'split-crossing' | 'plane-edge' | 'no-return-via' | 'far-return-via' | 'no-reference' | 'disconnected' | 'far-ground' | 'unrouted';
+
+export interface Issue {
+	kind: IssueKind;
+	severity: 'high' | 'medium' | 'low';
+	/** 走线所在层（或平面层） */
+	layer: number;
+	x: number;
+	y: number;
+	message: string;
+	lengthMm?: number;
+	distanceMm?: number;
+	trackId?: string;
+}
+
+export interface PlaneView {
+	layerId: number;
+	name: string;
+	net: string;
+	z: number;
+	/** 单元铜掩码（与 grid 对应） */
+	copper: Uint8Array;
+	field: CellField;
+	/** 等效回流路径长度（mm） */
+	returnPathMm: number;
+	ok: boolean;
+}
+
+export interface TraceView {
+	id: string;
+	layer: number;
+	x1: number;
+	y1: number;
+	x2: number;
+	y2: number;
+	width: number;
+	/** 沿 (x1,y1)→(x2,y2) 的电流（A），0 表示不承载信号电流 */
+	current: number;
+}
+
+export interface SourceView {
+	layerId: number;
+	x: number;
+	y: number;
+	current: number;
+	kind: 'terminal' | 'transfer';
+}
+
+export interface NetAnalysis {
+	net: string;
+	freq: number;
+	ok: boolean;
+	/** 网格（mm） */
+	grid: { x0: number; y0: number; d: number; nx: number; ny: number };
+	planes: PlaneView[];
+	traces: TraceView[];
+	vias: Array<{ x: number; y: number; d: number; net: string; signal: boolean }>;
+	sources: SourceView[];
+	refs: Array<{ layer: number; layerName: string; refs: Array<{ layerId: number; name: string; fraction: number; net: string; coverage: number }> }>;
+	metrics: {
+		traceLengthMm: number;
+		returnPathMm: number;
+		detourMm: number;
+		deltaLnH?: number;
+		loopAreaMm2?: number;
+		/** 每 mA 谐波电流在 100 MHz、3 m 处的估算场强（dBμV/m） */
+		emi100MHzPerMa?: number;
+	};
+	issues: Issue[];
+	warnings: string[];
+	solve: { iterations: number; converged: boolean; ms: number };
+}
+
+// ---------------------------------------------------------------------------
+
+interface Ref {
+	layer: CopperLayer;
+	fraction: number;
+	net: string;
+	coverage: number;
+}
+
+interface Loc {
+	x: number;
+	y: number;
+	w: number;
+}
+
+class UnionFind {
+	p: Int32Array;
+	constructor(n: number) {
+		this.p = new Int32Array(n);
+		for (let i = 0; i < n; i++) this.p[i] = i;
+	}
+
+	find(a: number): number {
+		while (this.p[a] !== a) {
+			this.p[a] = this.p[this.p[a]];
+			a = this.p[a];
+		}
+		return a;
+	}
+
+	union(a: number, b: number): void {
+		const ra = this.find(a);
+		const rb = this.find(b);
+		if (ra !== rb) this.p[rb] = ra;
+	}
+}
+
+const sevRank = { high: 0, medium: 1, low: 2 } as const;
+const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+/** 板上某层某点是否有铜（排除指定网络），返回该铜的网络名或 null */
+function copperNetAt(board: BoardModel, layer: CopperLayer, x: number, y: number, excludeNet: string, bbCache: Map<Region, number[]>): string | null {
+	for (const a of board.areas) {
+		if (a.layer !== layer.id || a.net === excludeNet) continue;
+		for (const r of a.regions) {
+			let bb = bbCache.get(r);
+			if (!bb) {
+				bb = ringBBox(r.outer);
+				bbCache.set(r, bb);
+			}
+			if (x < bb[0] || x > bb[2] || y < bb[1] || y > bb[3]) continue;
+			if (pointInRegion(r, x, y)) return a.net;
+		}
+	}
+	return null;
+}
+
+function padContains(p: Pad, x: number, y: number, tol: number): boolean {
+	if (Math.hypot(p.x - x, p.y - y) <= tol) return true;
+	return p.shape.length >= 6 && pointInRing(p.shape, x, y);
+}
+
+function trackLen(t: Track): number {
+	return Math.hypot(t.x2 - t.x1, t.y2 - t.y1);
+}
+
+export function listSignalNets(board: BoardModel): string[] {
+	const planeNets = new Set(board.areas.map((a) => a.net));
+	const nets = new Set<string>();
+	for (const t of board.tracks) if (t.net && !planeNets.has(t.net)) nets.add(t.net);
+	return [...nets].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }));
+}
+
+export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions = {}): NetAnalysis {
+	const t0 = now();
+	const freq = opts.freq ?? Infinity;
+	const I = opts.current ?? 1;
+	const maxNodes = opts.maxNodes ?? 128;
+	const cellsPerH = opts.cellsPerH ?? 3;
+	const rTerm = opts.terminalRadius ?? 3;
+	const rTr = opts.transferRadius ?? 5;
+	const warnings: string[] = [];
+	const issues: Issue[] = [];
+	const stack = board.stackup;
+	const layerById = new Map(stack.copper.map((c) => [c.id, c]));
+	const empty = (msg: string): NetAnalysis => ({
+		net,
+		freq,
+		ok: false,
+		grid: { x0: 0, y0: 0, d: 1, nx: 0, ny: 0 },
+		planes: [],
+		traces: [],
+		vias: [],
+		sources: [],
+		refs: [],
+		metrics: { traceLengthMm: 0, returnPathMm: 0, detourMm: 0 },
+		issues,
+		warnings: [...warnings, msg],
+		solve: { iterations: 0, converged: false, ms: now() - t0 },
+	});
+
+	// ---- 1. 网络几何与连通 ----
+	const idSet = opts.trackIds ? new Set(opts.trackIds) : null;
+	const tracks = board.tracks.filter((t) => t.net === net && layerById.has(t.layer) && (!idSet || idSet.has(t.id)));
+	if (!tracks.length) return empty(`网络 ${net} 没有可分析的走线`);
+	const vias = board.vias.filter((v) => v.net === net);
+	const pads = board.pads.filter((p) => p.net === net);
+	const T = tracks.length;
+	const V0 = 2 * T;
+	const P0 = V0 + vias.length;
+	const uf = new UnionFind(P0 + pads.length);
+	const ept = (k: number): [number, number, number] => {
+		const t = tracks[k >> 1];
+		return k & 1 ? [t.x2, t.y2, t.layer] : [t.x1, t.y1, t.layer];
+	};
+	for (let a = 0; a < V0; a++) {
+		const [xa, ya, la] = ept(a);
+		const wa = tracks[a >> 1].width;
+		for (let b = a + 1; b < V0; b++) {
+			const [xb, yb, lb] = ept(b);
+			if (la !== lb) continue;
+			const tol = Math.max(0.5 * Math.min(wa, tracks[b >> 1].width), 0.01);
+			if (Math.hypot(xa - xb, ya - yb) <= tol) uf.union(a, b);
+		}
+		vias.forEach((v, k) => {
+			if (Math.hypot(v.x - xa, v.y - ya) <= v.diameter / 2 + 0.01) uf.union(a, V0 + k);
+		});
+		pads.forEach((p, k) => {
+			if ((p.layer === la || p.layer === LAYER_MULTI) && padContains(p, xa, ya, wa / 2)) uf.union(a, P0 + k);
+		});
+	}
+	vias.forEach((v, k) => pads.forEach((p, q) => {
+		if (padContains(p, v.x, v.y, v.diameter / 2)) uf.union(V0 + k, P0 + q);
+	}));
+	const root = (k: number): number => uf.find(k);
+	const nodePos = new Map<number, [number, number]>();
+	for (let k = 0; k < V0; k++) {
+		const r = root(k);
+		if (!nodePos.has(r)) nodePos.set(r, [ept(k)[0], ept(k)[1]]);
+	}
+	vias.forEach((v, k) => nodePos.set(root(V0 + k), [v.x, v.y]));
+	pads.forEach((p, k) => nodePos.set(root(P0 + k), [p.x, p.y]));
+	const padOfRoot = new Map<number, Pad>();
+	pads.forEach((p, k) => {
+		if (!padOfRoot.has(root(P0 + k))) padOfRoot.set(root(P0 + k), p);
+	});
+	const viaRoots = new Set(vias.map((_, k) => root(V0 + k)));
+
+	// 邻接
+	const adj = new Map<number, Array<{ t: number; other: number; forward: boolean }>>();
+	for (let t = 0; t < T; t++) {
+		const a = root(2 * t);
+		const b = root(2 * t + 1);
+		if (a === b) continue;
+		if (!adj.has(a)) adj.set(a, []);
+		if (!adj.has(b)) adj.set(b, []);
+		adj.get(a)!.push({ t, other: b, forward: true });
+		adj.get(b)!.push({ t, other: a, forward: false });
+	}
+	// 端点：焊盘；无焊盘则取度为 1 的悬空端
+	let terminals = [...padOfRoot.keys()].filter((r) => adj.has(r));
+	if (terminals.length < 2) {
+		const ends = [...adj.keys()].filter((r) => adj.get(r)!.length === 1);
+		terminals = [...new Set([...terminals, ...ends])];
+		if (!padOfRoot.size) warnings.push('网络没有焊盘端点，按走线两端作为源/受端');
+	}
+	if (terminals.length < 2) return empty(`网络 ${net} 未形成两端连接（可能未布通）`);
+	// 驱动端：指定焊盘 → 引脚最多的器件 → 第一个
+	let driver = terminals[0];
+	if (opts.driverPadId) {
+		const k = pads.findIndex((p) => p.id === opts.driverPadId);
+		if (k >= 0) driver = root(P0 + k);
+	}
+	else {
+		let best = -1;
+		for (const r of terminals) {
+			const p = padOfRoot.get(r);
+			const comp = p?.componentId ? board.components.find((c) => c.id === p.componentId) : undefined;
+			const n = comp ? comp.padIds.length : 0;
+			if (n > best) {
+				best = n;
+				driver = r;
+			}
+		}
+	}
+	// BFS
+	const parent = new Map<number, { t: number; from: number; forward: boolean }>();
+	const seen = new Set([driver]);
+	const queue = [driver];
+	while (queue.length) {
+		const u = queue.shift()!;
+		for (const e of adj.get(u) ?? []) {
+			if (seen.has(e.other)) continue;
+			seen.add(e.other);
+			parent.set(e.other, { t: e.t, from: u, forward: e.forward });
+			queue.push(e.other);
+		}
+	}
+	const receivers = terminals.filter((r) => r !== driver && seen.has(r));
+	const unreached = terminals.filter((r) => r !== driver && !seen.has(r));
+	for (const r of unreached) {
+		const [x, y] = nodePos.get(r)!;
+		issues.push({ kind: 'unrouted', severity: 'medium', layer: tracks[0].layer, x, y, message: `端点 ${padOfRoot.get(r)?.designator ?? ''}${padOfRoot.get(r)?.number ? `.${padOfRoot.get(r)!.number}` : ''} 与驱动端不连通（未布通）` });
+	}
+	if (!receivers.length) return empty('没有与驱动端连通的受端');
+	const tCur = new Float64Array(T); // 沿 (x1,y1)→(x2,y2) 的电流
+	for (const r of receivers) {
+		let u = r;
+		while (u !== driver) {
+			const p = parent.get(u)!;
+			tCur[p.t] += ((p.forward ? 1 : -1) * I) / receivers.length;
+			u = p.from;
+		}
+	}
+
+	// ---- 2. 参考平面 ----
+	const bbCache = new Map<Region, number[]>();
+	const usedLayers = [...new Set(tracks.filter((_, k) => tCur[k] !== 0).map((t) => t.layer))];
+	const refsOf = new Map<number, Ref[]>();
+	const refsView: NetAnalysis['refs'] = [];
+	for (const L of usedLayers) {
+		const li = stack.copper.findIndex((c) => c.id === L);
+		const layer = stack.copper[li];
+		const neigh = [stack.copper[li - 1], stack.copper[li + 1]].filter(Boolean) as CopperLayer[];
+		const samples: Array<[number, number]> = [];
+		tracks.forEach((t, k) => {
+			if (t.layer !== L || tCur[k] === 0) return;
+			const n = Math.max(1, Math.ceil(trackLen(t) / 0.2));
+			for (let s = 0; s <= n; s++) samples.push([t.x1 + ((t.x2 - t.x1) * s) / n, t.y1 + ((t.y2 - t.y1) * s) / n]);
+		});
+		const cands: Ref[] = [];
+		for (const nb of neigh) {
+			const count = new Map<string, number>();
+			let cov = 0;
+			for (const [x, y] of samples) {
+				const nn = nb.kind === 'plane' ? copperNetAt(board, nb, x, y, net, bbCache) ?? '' : copperNetAt(board, nb, x, y, net, bbCache);
+				if (nn !== null) {
+					cov++;
+					count.set(nn, (count.get(nn) ?? 0) + 1);
+				}
+			}
+			const coverage = samples.length ? cov / samples.length : 0;
+			let dom = '';
+			let dn = -1;
+			for (const [k, v] of count) {
+				if (v > dn) {
+					dn = v;
+					dom = k;
+				}
+			}
+			if (coverage > 0) cands.push({ layer: nb, fraction: 0, net: dom, coverage });
+		}
+		let refs = cands.filter((c) => c.coverage >= 0.3);
+		if (refs.length === 2) {
+			const hA = Math.abs(refs[0].layer.z - layer.z);
+			const hB = Math.abs(refs[1].layer.z - layer.z);
+			refs[0].fraction = hB / (hA + hB);
+			refs[1].fraction = hA / (hA + hB);
+		}
+		else if (refs.length === 1) refs[0].fraction = 1;
+		else {
+			const t = tracks.find((tt) => tt.layer === L)!;
+			issues.push({ kind: 'no-reference', severity: 'high', layer: L, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, message: `${layer.name} 上的走线没有连续的参考平面（相邻层铜皮覆盖 <30%）` });
+			refs = [];
+		}
+		refsOf.set(L, refs);
+		refsView.push({ layer: L, layerName: layer.name, refs: refs.map((r) => ({ layerId: r.layer.id, name: r.layer.name, fraction: r.fraction, net: r.net, coverage: r.coverage })) });
+	}
+	const refPlanes = new Map<number, { layer: CopperLayer; net: string }>();
+	for (const rs of refsOf.values()) for (const r of rs) if (!refPlanes.has(r.layer.id)) refPlanes.set(r.layer.id, { layer: r.layer, net: r.net });
+
+	// ---- 3. 回流注入：按节点汇总各平面净电流 ----
+	const q = new Map<number, Map<number, number>>(); // root → plane → current
+	const addQ = (r: number, pl: number, v: number): void => {
+		if (!q.has(r)) q.set(r, new Map());
+		const m = q.get(r)!;
+		m.set(pl, (m.get(pl) ?? 0) + v);
+	};
+	tracks.forEach((t, k) => {
+		const c = tCur[k];
+		if (c === 0) return;
+		const a = root(2 * k);
+		const b = root(2 * k + 1);
+		const [start, end] = c > 0 ? [a, b] : [b, a];
+		for (const r of refsOf.get(t.layer) ?? []) {
+			addQ(end, r.layer.id, r.fraction * Math.abs(c));
+			addQ(start, r.layer.id, -r.fraction * Math.abs(c));
+		}
+	});
+	const planeNetOf = (pl: number): string => refPlanes.get(pl)?.net ?? '';
+	/** 端点的地连接：就近的平面网络过孔/通孔焊盘（10 mm 内取最近，超出 rTerm 时提示） */
+	const groundLocs = (px: number, py: number, pl: number): { locs: Loc[]; dist: number } => {
+		const gnet = planeNetOf(pl);
+		let best: Loc | null = null;
+		let bd = Infinity;
+		if (gnet) {
+			for (const v of board.vias) {
+				if (v.net !== gnet) continue;
+				const dd = Math.hypot(v.x - px, v.y - py);
+				if (dd < bd) {
+					bd = dd;
+					best = { x: v.x, y: v.y, w: 1 };
+				}
+			}
+			for (const p of board.pads) {
+				if (p.net !== gnet || p.layer !== LAYER_MULTI) continue;
+				const dd = Math.hypot(p.x - px, p.y - py);
+				if (dd < bd) {
+					bd = dd;
+					best = { x: p.x, y: p.y, w: 1 };
+				}
+			}
+		}
+		if (best && bd <= Math.max(rTerm, 10)) return { locs: [best], dist: bd };
+		return { locs: [{ x: px, y: py, w: 1 }], dist: bd };
+	};
+	/** 平面 A↔B 之间的回流转移位置（同网络：该网络过孔；不同网络：两网络间的去耦电容） */
+	const transferLocs = (px: number, py: number, planes: number[]): { locs: Loc[]; dist: number } => {
+		const nets = [...new Set(planes.map(planeNetOf))];
+		const cands: Array<{ x: number; y: number; s: number; cap: boolean }> = [];
+		if (nets.length === 1) {
+			for (const v of board.vias) if (v.net === nets[0]) cands.push({ x: v.x, y: v.y, s: Math.hypot(v.x - px, v.y - py), cap: false });
+			for (const p of board.pads) if (p.net === nets[0] && p.layer === LAYER_MULTI) cands.push({ x: p.x, y: p.y, s: Math.hypot(p.x - px, p.y - py), cap: false });
+		}
+		else {
+			const netSet = new Set(nets);
+			for (const comp of board.components) {
+				const cp = comp.padIds.map((id) => board.pads.find((p) => p.id === id)).filter(Boolean) as Pad[];
+				const cn = new Set(cp.map((p) => p.net));
+				if ([...netSet].every((n) => cn.has(n))) {
+					const x = cp.reduce((s, p) => s + p.x, 0) / cp.length;
+					const y = cp.reduce((s, p) => s + p.y, 0) / cp.length;
+					cands.push({ x, y, s: Math.hypot(x - px, y - py), cap: true });
+				}
+			}
+		}
+		if (!cands.length) return { locs: [], dist: Infinity };
+		cands.sort((a, b) => a.s - b.s);
+		const dist = cands[0].s;
+		let use = cands.filter((c) => c.s <= rTr).slice(0, 6);
+		if (!use.length) use = [cands[0]];
+		// 两过孔环路电感 ∝ ln(s/r)，电容再加约 0.7 nH 的 ESL 等效
+		const ids = [...planes];
+		const zs = ids.map((id) => layerById.get(id)!.z);
+		const hpp = Math.max(0.05, Math.max(...zs) - Math.min(...zs)) * M;
+		const rv = 0.15;
+		const Ls = use.map((c) => ((MU0 * hpp) / Math.PI) * Math.log(Math.max(c.s, 2 * rv) / rv) + (c.cap ? 0.7e-9 : 0));
+		const inv = Ls.map((l) => 1 / l);
+		const sum = inv.reduce((a, b) => a + b, 0);
+		return { locs: use.map((c, k) => ({ x: c.x, y: c.y, w: inv[k] / sum })), dist };
+	};
+	const sourcesMm = new Map<number, Array<{ x: number; y: number; current: number; kind: 'terminal' | 'transfer' }>>();
+	const idealMm = new Map<number, Array<{ x: number; y: number; current: number }>>();
+	const transfers: Array<{ x: number; y: number; z1: number; z2: number; current: number }> = [];
+	const terminalsXY: Array<{ px: number; py: number; gx: number; gy: number; pl: number; current: number }> = [];
+	for (const pl of refPlanes.keys()) {
+		sourcesMm.set(pl, []);
+		idealMm.set(pl, []);
+	}
+	for (const [r, m] of q) {
+		const [px, py] = nodePos.get(r)!;
+		const nz = [...m].filter(([, v]) => Math.abs(v) > 1e-12 * Math.abs(I));
+		if (!nz.length) continue;
+		const isTerminal = padOfRoot.has(r) || terminals.includes(r);
+		if (!isTerminal) for (const [pl, v] of nz) idealMm.get(pl)!.push({ x: px, y: py, current: v });
+		if (isTerminal) {
+			for (const [pl, v] of nz) {
+				const g = groundLocs(px, py, pl);
+				for (const l of g.locs) {
+					sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'terminal' });
+					idealMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w });
+					terminalsXY.push({ px, py, gx: l.x, gy: l.y, pl, current: v * l.w });
+				}
+				if (g.dist > rTerm) {
+					const pad = padOfRoot.get(r);
+					const tail = g.dist <= 10 ? `，最近的在 ${g.dist.toFixed(1)} mm 外` : '，按理想连接计算';
+					issues.push({ kind: 'far-ground', severity: 'low', layer: pl, x: px, y: py, distanceMm: g.dist, message: `${pad?.designator ?? '端点'}${pad?.number ? `.${pad.number}` : ''} 附近 ${rTerm} mm 内没有 ${planeNetOf(pl) || '参考'} 过孔${tail}` });
+				}
+			}
+		}
+		else {
+			const planes = nz.map(([pl]) => pl);
+			const tl = transferLocs(px, py, planes);
+			const nets = [...new Set(planes.map(planeNetOf))];
+			const what = nets.length > 1 ? `${nets.join('↔')} 去耦电容` : `${nets[0]} 回流过孔`;
+			if (!tl.locs.length) {
+				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
+				for (const [pl, v] of nz) sourcesMm.get(pl)!.push({ x: px, y: py, current: v, kind: 'transfer' });
+				continue;
+			}
+			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
+			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个` });
+			for (const [pl, v] of nz) for (const l of tl.locs) sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'transfer' });
+			// 竖直转移电流（用于偶极矩）：从净流出平面流向净流入平面
+			const zOf = (pl: number): number => layerById.get(pl)!.z * M;
+			for (const l of tl.locs) {
+				const pos = nz.filter(([, v]) => v > 0);
+				const neg = nz.filter(([, v]) => v < 0);
+				for (const [pa, va] of pos) {
+					for (const [pb, vb] of neg) {
+						const share = (va * -vb) / nz.filter(([, v]) => v > 0).reduce((s, [, v]) => s + v, 0);
+						transfers.push({ x: l.x * M, y: l.y * M, z1: zOf(pb), z2: zOf(pa), current: share * l.w });
+					}
+				}
+			}
+		}
+	}
+
+	// ---- 4. 计算区域与网格 ----
+	let bb = [Infinity, Infinity, -Infinity, -Infinity];
+	const grow = (x: number, y: number): void => {
+		bb = [Math.min(bb[0], x), Math.min(bb[1], y), Math.max(bb[2], x), Math.max(bb[3], y)];
+	};
+	tracks.forEach((t, k) => {
+		if (tCur[k] === 0) return;
+		grow(t.x1, t.y1);
+		grow(t.x2, t.y2);
+	});
+	for (const s of sourcesMm.values()) for (const p of s) grow(p.x, p.y);
+	let hMin = Infinity;
+	let hMax = 0;
+	for (const [L, rs] of refsOf) {
+		for (const r of rs) {
+			const h = Math.abs(r.layer.z - layerById.get(L)!.z);
+			hMin = Math.min(hMin, h);
+			hMax = Math.max(hMax, h);
+		}
+	}
+	if (!refPlanes.size || !Number.isFinite(hMin)) return { ...empty('没有可求解的参考平面'), traces: tracksView() };
+	const margin = Math.max(1, 8 * hMax);
+	let obb = [Infinity, Infinity, -Infinity, -Infinity];
+	for (const r of board.outline) {
+		const b2 = ringBBox(r.outer);
+		obb = [Math.min(obb[0], b2[0]), Math.min(obb[1], b2[1]), Math.max(obb[2], b2[2]), Math.max(obb[3], b2[3])];
+	}
+	// 绕行通道：在整板粗网格上 BFS 找源→汇的铜皮通路，把通路包围盒并入计算区域，
+	// 否则窄计算区域会把绕过分割端部的回流通道截掉
+	{
+		const fb = Number.isFinite(obb[0]) ? obb : [bb[0] - 20, bb[1] - 20, bb[2] + 20, bb[3] + 20];
+		const dc = Math.max(0.1, Math.max(fb[2] - fb[0], fb[3] - fb[1]) / 400);
+		const gc = makeGrid(fb[0] * M, fb[1] * M, fb[2] * M, fb[3] * M, dc * M);
+		const oc = new Uint8Array((gc.nx - 1) * (gc.ny - 1));
+		if (board.outline.length) for (const r of board.outline) fillRegion(gc, oc, r, 1, M);
+		else oc.fill(1);
+		for (const pl of refPlanes.keys()) {
+			const mc = planeMask(board, gc, pl, oc);
+			const srcs = sourcesMm.get(pl)!;
+			const pos = srcs.filter((s) => s.current > 0);
+			const neg = srcs.filter((s) => s.current < 0);
+			if (!pos.length || !neg.length) continue;
+			const snap = Math.ceil(0.6 / dc);
+			const start = nearestSet(gc, mc, pos[0].x * M, pos[0].y * M, snap);
+			const goals = [...pos.slice(1), ...neg].map((s) => nearestSet(gc, mc, s.x * M, s.y * M, snap)).filter((c) => c >= 0);
+			const pb = bfsPathBBox(gc, mc, start, goals);
+			if (pb) {
+				const pad = 2 * hMax + dc;
+				grow(fb[0] + pb[0] * dc - pad, fb[1] + pb[1] * dc - pad);
+				grow(fb[0] + (pb[2] + 1) * dc + pad, fb[1] + (pb[3] + 1) * dc + pad);
+			}
+		}
+	}
+	let x0 = bb[0] - margin;
+	let y0 = bb[1] - margin;
+	let x1 = bb[2] + margin;
+	let y1 = bb[3] + margin;
+	if (Number.isFinite(obb[0])) {
+		x0 = Math.max(x0, obb[0] - 0.5);
+		y0 = Math.max(y0, obb[1] - 0.5);
+		x1 = Math.min(x1, obb[2] + 0.5);
+		y1 = Math.min(y1, obb[3] + 0.5);
+	}
+	const span = Math.max(x1 - x0, y1 - y0);
+	const d = Math.max(hMin / cellsPerH, span / (maxNodes - 1));
+	if (d > hMin / 1.5) warnings.push(`网格 ${d.toFixed(3)} mm 粗于介质厚度 ${hMin.toFixed(3)} mm 的 2/3，回流横向宽度为近似值；可提高"精度"`);
+	const grid: Grid = makeGrid(x0 * M, y0 * M, x1 * M, y1 * M, d * M);
+	const C = grid.nx - 1;
+	const R = grid.ny - 1;
+
+	// ---- 5. 参考平面铜皮掩码 ----
+	const outlineMask = new Uint8Array(C * R);
+	if (board.outline.length) for (const r of board.outline) fillRegion(grid, outlineMask, r, 1, M);
+	else outlineMask.fill(1);
+	const planeIds = [...refPlanes.keys()];
+	const masks = new Map<number, Uint8Array>();
+	for (const pl of planeIds) masks.set(pl, planeMask(board, grid, pl, outlineMask));
+
+	// ---- 6. 求解 ----
+	const ctx = new SolverContext(grid);
+	const snapR = Math.ceil(0.6 / d);
+	const buildPlanes = (useIdeal: boolean): { inputs: PlaneInput[]; failed: number[] } => {
+		const inputs: PlaneInput[] = [];
+		const failed: number[] = [];
+		for (const pl of planeIds) {
+			const layer = layerById.get(pl)!;
+			const mask = useIdeal ? new Uint8Array(C * R).fill(1) : masks.get(pl)!;
+			const list = useIdeal ? idealMm.get(pl)! : sourcesMm.get(pl)!;
+			const srcs = [];
+			let bad = false;
+			for (const s of list) {
+				const cell = nearestSet(grid, mask, s.x * M, s.y * M, snapR);
+				if (cell < 0) {
+					bad = true;
+					break;
+				}
+				srcs.push({ cell, current: s.current });
+			}
+			if (bad) {
+				failed.push(pl);
+				continue;
+			}
+			inputs.push({ z: layer.z * M, copper: mask, sources: srcs, thickness: layer.thickness * M, label: layer.name });
+		}
+		return { inputs, failed };
+	};
+	const paths: CurrentPath[] = [];
+	tracks.forEach((t, k) => {
+		const c = tCur[k];
+		if (c === 0) return;
+		const z = layerById.get(t.layer)!.z * M;
+		const pts = c > 0 ? [t.x1 * M, t.y1 * M, t.x2 * M, t.y2 * M] : [t.x2 * M, t.y2 * M, t.x1 * M, t.y1 * M];
+		paths.push({ z, current: Math.abs(c), points: pts });
+	});
+	// 端点闭合段：器件内部"信号脚 → 地脚"的水平电流（位于走线层高度）。高频回流会被吸到它正下方，
+	// 且它与平面上横向流向地过孔的电流相互抵消；漏掉它会把端点地孔偏移误算成附加电感。
+	const terminalZ = (tm: { px: number; py: number }): number => {
+		const pad = [...padOfRoot.values()].find((p) => Math.hypot(p.x - tm.px, p.y - tm.py) < 1e-6);
+		return (layerById.get(pad && pad.layer !== LAYER_MULTI ? pad.layer : tracks[0].layer)?.z ?? 0) * M;
+	};
+	const pathsAct: CurrentPath[] = [...paths];
+	for (const tm of terminalsXY) {
+		if (Math.hypot(tm.gx - tm.px, tm.gy - tm.py) < 1e-9) continue;
+		pathsAct.push({ z: terminalZ(tm), current: tm.current, points: [tm.px * M, tm.py * M, tm.gx * M, tm.gy * M] });
+	}
+	let { inputs, failed } = buildPlanes(false);
+	for (const pl of failed) {
+		const s = sourcesMm.get(pl)![0];
+		issues.push({ kind: 'disconnected', severity: 'high', layer: pl, x: s?.x ?? 0, y: s?.y ?? 0, message: `${layerById.get(pl)!.name} 在回流注入点附近没有铜皮` });
+	}
+	let res = solve(ctx, inputs, pathsAct, { freq });
+	// 直流不连通：源/汇落在不同铜块 → 该平面没有回流通路
+	const badPlanes = res.planes.map((p, i) => (p.dc.ok ? -1 : i)).filter((i) => i >= 0);
+	if (badPlanes.length) {
+		for (const i of badPlanes) {
+			const pl = planeIds.find((id) => layerById.get(id)!.name === inputs[i].label)!;
+			const s = sourcesMm.get(pl)![0];
+			issues.push({ kind: 'disconnected', severity: 'high', layer: pl, x: s?.x ?? 0, y: s?.y ?? 0, message: `${inputs[i].label} 上回流的源端与受端位于互不相连的铜皮上（分割/孤岛），回流只能经电容或其他层绕行` });
+		}
+		inputs = inputs.filter((_, i) => !badPlanes.includes(i));
+		res = solve(ctx, inputs, pathsAct, { freq });
+	}
+	let iterations = res.iterations;
+	let converged = res.converged;
+	const hf = Number.isFinite(freq) ? solve(ctx, inputs, pathsAct, { freq: Infinity }) : res;
+	if (hf !== res) iterations += hf.iterations;
+
+	// ---- 7. 指标 ----
+	const planesView: PlaneView[] = [];
+	let returnPath = 0;
+	for (const p of res.planes) {
+		const id = planeIds.find((pl) => layerById.get(pl)!.name === p.label)!;
+		const f = cellField(grid, p);
+		const rp = returnPathLength(grid, f, I) / M;
+		returnPath += rp;
+		planesView.push({ layerId: id, name: p.label ?? '', net: planeNetOf(id), z: layerById.get(id)!.z, copper: masks.get(id)!, field: f, returnPathMm: rp, ok: true });
+	}
+	for (const pl of planeIds) {
+		if (!planesView.some((p) => p.layerId === pl)) {
+			planesView.push({ layerId: pl, name: layerById.get(pl)!.name, net: planeNetOf(pl), z: layerById.get(pl)!.z, copper: masks.get(pl)!, field: cellField(grid, emptySolution(grid, layerById.get(pl)!.z * M)), returnPathMm: 0, ok: false });
+		}
+	}
+	const traceLen = tracks.reduce((s, t, k) => s + (tCur[k] !== 0 ? (trackLen(t) * Math.abs(tCur[k])) / I : 0), 0);
+	const metrics: NetAnalysis['metrics'] = { traceLengthMm: traceLen, returnPathMm: returnPath, detourMm: Math.max(0, returnPath - traceLen) };
+	// 偶极矩：平面 + 走线 + 端点竖直段 + 换层信号过孔 + 平面间转移
+	const closures: Segment3[] = [];
+	for (const tm of terminalsXY) {
+		// 受端（v>0）：焊盘 → 地点（水平段已在 pathsAct 中）→ 向下到平面；源端反之
+		const zp = layerById.get(tm.pl)!.z * M;
+		closures.push({ x1: tm.gx * M, y1: tm.gy * M, z1: terminalZ(tm), x2: tm.gx * M, y2: tm.gy * M, z2: zp, current: tm.current });
+	}
+	tracks.forEach((t, k) => {
+		// 换层信号过孔：在一条走线终点所在节点，若下一段在别的层，加竖直段
+		if (tCur[k] === 0) return;
+		const end = tCur[k] > 0 ? root(2 * k + 1) : root(2 * k);
+		if (!viaRoots.has(end)) return;
+		for (const e of adj.get(end) ?? []) {
+			const t2 = tracks[e.t];
+			if (e.t === k || tCur[e.t] === 0 || t2.layer === t.layer) continue;
+			const outgoing = (tCur[e.t] > 0) === e.forward;
+			if (!outgoing) continue;
+			const [vx, vy] = nodePos.get(end)!;
+			closures.push({ x1: vx * M, y1: vy * M, z1: layerById.get(t.layer)!.z * M, x2: vx * M, y2: vy * M, z2: layerById.get(t2.layer)!.z * M, current: Math.abs(tCur[e.t]) });
+		}
+	});
+	for (const tr of transfers) closures.push({ x1: tr.x, y1: tr.y, z1: tr.z1, x2: tr.x, y2: tr.y, z2: tr.z2, current: tr.current });
+	const cx = ((bb[0] + bb[2]) / 2) * M;
+	const cy = ((bb[1] + bb[3]) / 2) * M;
+	const mvec = magneticMoment(grid, hf.planes, pathsAct, closures, cx, cy);
+	metrics.loopAreaMm2 = Math.hypot(...mvec) / Math.abs(I) / (M * M);
+	metrics.emi100MHzPerMa = dBuV(loopEField(100e6, (metrics.loopAreaMm2 * M * M) * 1e-3));
+	if (opts.computeDeltaL !== false && hf.planes.length) {
+		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I);
+		const ideal = buildPlanes(true);
+		const keep = new Set(hf.planes.map((p) => p.label));
+		const idealInputs = ideal.inputs.filter((p) => keep.has(p.label));
+		const resI = solve(ctx, idealInputs, pathsAct, { freq: Infinity });
+		iterations += resI.iterations;
+		converged = converged && resI.converged;
+		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsAct, I);
+		metrics.deltaLnH = (lAct - lIdeal) * 1e9;
+	}
+
+	// ---- 8. 走线级问题：跨分割、贴边 ----
+	tracks.forEach((t, k) => {
+		if (tCur[k] === 0) return;
+		for (const r of refsOf.get(t.layer) ?? []) {
+			const mask = masks.get(r.layer.id)!;
+			const h = Math.abs(r.layer.z - layerById.get(t.layer)!.z);
+			const len = trackLen(t);
+			const n = Math.max(2, Math.ceil(len / (d / 2)));
+			let runStart = -1;
+			let seenCopper = false;
+			let edgeRun = 0;
+			let edgeStart = -1;
+			const edgeR = Math.max(1, Math.round((3 * h) / d));
+			for (let s = 0; s <= n; s++) {
+				const x = t.x1 + ((t.x2 - t.x1) * s) / n;
+				const y = t.y1 + ((t.y2 - t.y1) * s) / n;
+				const i = Math.floor((x - x0) / d);
+				const j = Math.floor((y - y0) / d);
+				const inside = i >= 0 && j >= 0 && i < C && j < R;
+				const cu = inside && mask[j * C + i] === 1;
+				if (!cu && runStart < 0) runStart = s;
+				if (cu || s === n) {
+					if (runStart >= 0) {
+						const sEnd = cu ? s : s + 1;
+						const runLen = ((sEnd - runStart) * len) / n;
+						if (runLen >= d && (seenCopper || cu)) {
+							const sm = (runStart + sEnd - 1) / 2;
+							issues.push({
+								kind: 'split-crossing',
+								severity: runLen > 3 * h ? 'high' : 'medium',
+								layer: t.layer,
+								trackId: t.id,
+								x: t.x1 + ((t.x2 - t.x1) * sm) / n,
+								y: t.y1 + ((t.y2 - t.y1) * sm) / n,
+								lengthMm: runLen,
+								message: `走线跨越 ${r.layer.name}（${r.net || '参考平面'}）的分割/挖槽 ${runLen.toFixed(2)} mm，高频回流被迫绕行`,
+							});
+						}
+						runStart = -1;
+					}
+					if (cu) seenCopper = true;
+				}
+				// 贴边：铜上但 3h 内有空隙
+				let nearEdge = false;
+				if (cu) {
+					for (let dj = -edgeR; dj <= edgeR && !nearEdge; dj++) {
+						for (let di = -edgeR; di <= edgeR; di++) {
+							if (di * di + dj * dj > edgeR * edgeR) continue;
+							const ii = i + di;
+							const jj = j + dj;
+							if (ii < 0 || jj < 0 || ii >= C || jj >= R || !mask[jj * C + ii]) {
+								nearEdge = true;
+								break;
+							}
+						}
+					}
+				}
+				if (nearEdge) {
+					if (edgeStart < 0) edgeStart = s;
+					edgeRun = s - edgeStart + 1;
+				}
+				if ((!nearEdge || s === n) && edgeStart >= 0) {
+					const runLen = (edgeRun * len) / n;
+					if (runLen >= 5 * h) {
+						const sm = edgeStart + edgeRun / 2;
+						issues.push({ kind: 'plane-edge', severity: runLen > 30 * h ? 'medium' : 'low', layer: t.layer, trackId: t.id, x: t.x1 + ((t.x2 - t.x1) * sm) / n, y: t.y1 + ((t.y2 - t.y1) * sm) / n, lengthMm: runLen, message: `走线有 ${runLen.toFixed(1)} mm 距 ${r.layer.name} 铜皮边缘/空隙不足 3h（${(3 * h).toFixed(2)} mm），回流受挤压、边缘辐射增大` });
+					}
+					edgeStart = -1;
+					edgeRun = 0;
+				}
+			}
+		}
+	});
+	issues.sort((a, b) => sevRank[a.severity] - sevRank[b.severity]);
+
+	const sourcesView: SourceView[] = [];
+	for (const [pl, list] of sourcesMm) for (const s of list) sourcesView.push({ layerId: pl, x: s.x, y: s.y, current: s.current, kind: s.kind });
+	return {
+		net,
+		freq,
+		ok: res.planes.length > 0,
+		grid: { x0, y0, d, nx: grid.nx, ny: grid.ny },
+		planes: planesView,
+		traces: tracksView(),
+		vias: board.vias.filter((v) => v.x >= x0 && v.x <= x1 && v.y >= y0 && v.y <= y1).map((v) => ({ x: v.x, y: v.y, d: v.diameter, net: v.net, signal: v.net === net })),
+		sources: sourcesView,
+		refs: refsView,
+		metrics,
+		issues,
+		warnings,
+		solve: { iterations, converged, ms: now() - t0 },
+	};
+
+	function tracksView(): TraceView[] {
+		return tracks.map((t, k) => ({ id: t.id, layer: t.layer, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, width: t.width, current: tCur[k] }));
+	}
+}
+
+/** 某铜层在网格上的铜皮掩码：铺铜/填充（内电层减反焊盘）+ 焊盘 + 走线 + 过孔环，限制在板框内 */
+export function planeMask(board: BoardModel, grid: Grid, pl: number, outlineMask: Uint8Array): Uint8Array {
+	const C = grid.nx - 1;
+	const R = grid.ny - 1;
+	const mask = new Uint8Array(C * R);
+	for (const a of board.areas) {
+		if (a.layer !== pl) continue;
+		for (const r of a.regions) fillRegion(grid, mask, r, 1, M);
+		if (a.kind === 'plane') {
+			for (const v of board.vias) if (v.net !== a.net) fillDisk(grid, mask, v.x, v.y, v.diameter / 2 + board.planeClearance, 0, M);
+			for (const p of board.pads) if (p.layer === LAYER_MULTI && p.net !== a.net) fillDisk(grid, mask, p.x, p.y, (p.drill ?? 0.3) / 2 + 0.15 + board.planeClearance, 0, M);
+		}
+	}
+	for (const p of board.pads) if (p.layer === pl) fillRings(grid, mask, [p.shape], 1, M);
+	for (const t of board.tracks) if (t.layer === pl) fillCapsule(grid, mask, t.x1, t.y1, t.x2, t.y2, t.width / 2, 1, M);
+	for (const v of board.vias) fillDisk(grid, mask, v.x, v.y, v.diameter / 2, 1, M);
+	for (let c = 0; c < C * R; c++) mask[c] &= outlineMask[c];
+	return mask;
+}
+
+/** 4 连通 BFS：从 start 到所有 goals 的最短路径所经单元的包围盒 [i0,j0,i1,j1]；有不可达目标时返回 null */
+function bfsPathBBox(g: Grid, mask: Uint8Array, start: number, goals: number[]): [number, number, number, number] | null {
+	if (start < 0 || !goals.length) return null;
+	const C = g.nx - 1;
+	const R = g.ny - 1;
+	const prev = new Int32Array(C * R).fill(-1);
+	prev[start] = start;
+	const queue = new Int32Array(C * R);
+	let head = 0;
+	let tail = 0;
+	queue[tail++] = start;
+	while (head < tail) {
+		const c = queue[head++];
+		const i = c % C;
+		const j = (c - i) / C;
+		const nb = [i > 0 ? c - 1 : -1, i < C - 1 ? c + 1 : -1, j > 0 ? c - C : -1, j < R - 1 ? c + C : -1];
+		for (const n of nb) {
+			if (n < 0 || !mask[n] || prev[n] >= 0) continue;
+			prev[n] = c;
+			queue[tail++] = n;
+		}
+	}
+	const bb: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
+	for (const gl of goals) {
+		if (prev[gl] < 0) return null;
+		let c = gl;
+		for (;;) {
+			const i = c % C;
+			const j = (c - i) / C;
+			bb[0] = Math.min(bb[0], i);
+			bb[1] = Math.min(bb[1], j);
+			bb[2] = Math.max(bb[2], i);
+			bb[3] = Math.max(bb[3], j);
+			if (c === start) break;
+			c = prev[c];
+		}
+	}
+	return bb;
+}
+
+function emptySolution(g: Grid, z: number): PlaneSolution {
+	const nfx = g.nx * (g.ny - 1);
+	const nfy = (g.nx - 1) * g.ny;
+	return {
+		z,
+		fxr: new Float64Array(nfx),
+		fxi: new Float64Array(nfx),
+		fyr: new Float64Array(nfy),
+		fyi: new Float64Array(nfy),
+		dc: { fx: new Float64Array(nfx), fy: new Float64Array(nfy), iterations: 0, ok: false },
+		topo: { nFree: 0, nGroups: 0, nodeVar: new Int32Array(0), groupSize: new Int32Array(0), cellComp: new Int32Array(0), nComp: 0 },
+		rs: 0,
+	};
+}

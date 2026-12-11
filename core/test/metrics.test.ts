@@ -23,10 +23,12 @@ test('平面电感项 vs 镜像法，开槽/分割的附加电感 ΔL', () => {
 	const ctx = new SolverContext(base.grid);
 	const pts = base.paths[0].points;
 	const len = pts[2] - pts[0];
+	// 走线自身项（无平面），从总量中扣除后即为"平面项"
+	const lTrace = planeInductanceTerm(ctx, [], base.paths, 1);
 	const lplane = (sc: ReturnType<typeof microstripScene>): number => {
 		const r = solve(ctx, sc.planes, sc.paths, { freq: Infinity });
 		assert.ok(r.converged);
-		return planeInductanceTerm(ctx, r.planes, sc.paths, 1);
+		return planeInductanceTerm(ctx, r.planes, sc.paths, 1) - lTrace;
 	};
 	const l0 = lplane(base);
 	const ana = -mutualParallel(len, 2 * h);
