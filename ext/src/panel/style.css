@@ -60,3 +60,16 @@ th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #1f262e; }
 th { color: #9aa7b4; font-weight: 500; position: sticky; top: 0; background: #11161c; }
 tbody tr { cursor: pointer; } tbody tr:hover { background: #18202a; }
 td.msg { color: #9aa7b4; max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* 面向新手的图注与结论 */
+.figcap { padding: 4px 10px 6px; font-size: 11.5px; color: #9aa7b4; background: #0d1117; border-bottom: 1px solid #1d252f; line-height: 1.5; }
+.figcap b { color: #e6edf3; }
+.legend .ltitle { font-size: 10.5px; color: #c9d4df; margin-bottom: 3px; }
+.cap { color: #8b98a5; font-size: 11px; margin: 6px 0 0; line-height: 1.5; }
+.verdict { display: flex; align-items: center; gap: 8px; margin: 2px 0 8px; font-weight: 600; color: #e6edf3; }
+.pill { display: inline-block; font-size: 11px; font-weight: 700; color: #0b0f14; border-radius: 999px; padding: 0 9px; white-space: nowrap; }
+.issues li .why { color: #9aa7b4; font-size: 11px; margin-top: 2px; }
+.issues li .fix { color: #b9e5c6; font-size: 11px; margin-top: 2px; }
+.issues li .fix:before { content: "怎么改："; color: #2ecc71; font-weight: 600; }
+.issues li em { font-style: normal; font-size: 10.5px; color: #8b98a5; }
+.modal .cap { margin: 0 0 8px; }

@@ -10,7 +10,8 @@ import { demoBoard } from '../../../core/src/demo.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
-import { FREQS, FREQ_LABEL, KIND_LABEL, SEV_LABEL } from '../shared/viz.ts';
+import { FREQS, FREQ_LABEL, KIND_LABEL } from '../shared/viz.ts';
+import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -62,19 +63,20 @@ function buildDom(): void {
 	<main>
 		<section class="view">
 			<div id="tabs" class="tabs"></div>
+			<div id="figcap" class="figcap"></div>
 			<canvas id="cv"></canvas>
 			<div id="hover" class="hover"></div>
-			<div class="legend"><div class="bar" id="bar"></div><div class="lab"><span id="lmax">峰值</span><span>×10⁻¹</span><span>×10⁻²</span><span>×10⁻³</span></div></div>
+			<div class="legend"><div class="ltitle">回流电流强度</div><div class="bar" id="bar"></div><div class="lab"><span id="lmax">最强</span><span>1/10</span><span>1/100</span><span>1/1000</span></div></div>
 			<div id="busy" class="busy hidden"><div class="spin"></div><span id="busyText">求解中…</span></div>
 		</section>
 		<aside>
 			<div class="card" id="metrics"></div>
-			<div class="card"><h3>层叠与参考平面</h3><div id="stack"></div></div>
+			<div class="card"><h3>层叠与参考平面</h3><div id="stack"></div><p class="cap">图：层叠截面，上面是顶层。红框是信号所在层，蓝框是回流参考层，百分比是回流分到这一层的比例。</p></div>
 			<div class="card issues"><h3>问题 <span id="icount"></span></h3><ol id="issues"></ol></div>
 		</aside>
 	</main>
 	<footer id="status">准备中…</footer>
-	<div id="scanPanel" class="modal hidden"><div class="modal-box"><div class="modal-head"><b>全板回流扫描</b><span id="scanProg"></span><button id="scanClose">关闭</button></div><table><thead><tr><th>网络</th><th>ΔL (nH)</th><th>环路面积 (mm²)</th><th>绕行 (mm)</th><th>高</th><th>中</th><th>低</th><th>首要问题</th></tr></thead><tbody id="scanBody"></tbody></table></div></div>
+	<div id="scanPanel" class="modal hidden"><div class="modal-box"><div class="modal-head"><b>全板回流扫描</b><span id="scanProg"></span><button id="scanClose">关闭</button></div><p class="cap">逐条网络计算回流，问题最严重的排在前面；点一行查看那条网络。</p><table><thead><tr><th>结论</th><th>网络</th><th title="${METRIC_HELP.deltaL}">附加电感 ΔL (nH)</th><th title="${METRIC_HELP.loop}">环路面积 (mm²)</th><th title="${METRIC_HELP.detour}">多绕 (mm)</th><th>严重</th><th>注意</th><th>提示</th><th>首要问题</th></tr></thead><tbody id="scanBody"></tbody></table></div></div>
 </div>`;
 	const bar = $('#bar');
 	const stops: string[] = [];
@@ -153,25 +155,34 @@ function render(a: NetAnalysis): void {
 		render(a);
 	}));
 	const p = a.planes[S.plane];
-	$('#lmax').textContent = p ? `峰值 ${fmtK(p.field.max)}` : '峰值';
+	$('#lmax').textContent = p ? `最强 ${fmtK(p.field.max)}` : '最强';
+	$('#figcap').innerHTML = p
+		? `图：<b>${esc(p.name)}${p.net && !p.name.toUpperCase().includes(p.net.toUpperCase()) ? `（${esc(p.net)}）` : ''}</b> 上的回流分布 · ${esc(fmtFreq(a.freq))}。越亮回流越集中，白色流线是回流方向，白线是信号走线，圆点是问题位置（编号同右侧列表）。`
+		: '';
 	// 指标
 	const m = a.metrics;
 	const dl = m.deltaLnH;
 	const dlCls = dl === undefined ? '' : dl < 0.2 ? 'good' : dl < 1 ? 'warn' : 'bad';
 	const emi = m.emi100MHzPerMa;
+	const v = verdict(a);
 	$('#metrics').innerHTML = `
 		<h3>${esc(a.net)} <small>${fmtFreq(a.freq)}</small></h3>
-		<div class="kv"><span>附加环路电感 ΔL（高频）</span><b class="${dlCls}">${dl === undefined ? '—' : `${dl.toFixed(2)} nH`}</b></div>
-		<div class="kv"><span>等效环路面积（高频）</span><b>${m.loopAreaMm2 === undefined ? '—' : `${m.loopAreaMm2.toFixed(2)} mm²`}</b></div>
-		<div class="kv"><span>回流等效路径 / 走线</span><b>${m.returnPathMm.toFixed(1)} / ${m.traceLengthMm.toFixed(1)} mm</b></div>
-		<div class="kv"><span>回流绕行</span><b class="${m.detourMm > 3 ? 'warn' : ''}">+${m.detourMm.toFixed(1)} mm</b></div>
-		<div class="kv"><span title="差模辐射估算：每 1 mA 谐波电流、3 m 法、含地面反射；B 类限值 40 dBμV/m（30–230 MHz）">辐射估算 @100MHz/mA</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
-		<p class="note">ΔL 为相对"同端点 + 实心参考平面 + 换层过孔原位回流"的附加电感，只反映布局缺陷。</p>`;
+		<div class="verdict"><span class="pill" style="background:${v.color}">${esc(v.label)}</span><span>${esc(v.summary)}</span></div>
+		<div class="kv"><span title="${esc(METRIC_HELP.deltaL)}">附加电感 ΔL</span><b class="${dlCls}">${dl === undefined ? '—' : `${dl.toFixed(2)} nH`}</b></div>
+		<div class="kv"><span title="${esc(METRIC_HELP.loop)}">环路面积</span><b>${m.loopAreaMm2 === undefined ? '—' : `${m.loopAreaMm2.toFixed(2)} mm²`}</b></div>
+		<div class="kv"><span>回流路径 / 信号线长度</span><b>${m.returnPathMm.toFixed(1)} / ${m.traceLengthMm.toFixed(1)} mm</b></div>
+		<div class="kv"><span title="${esc(METRIC_HELP.detour)}">多绕</span><b class="${m.detourMm > 3 ? 'warn' : ''}">${m.detourMm.toFixed(1)} mm</b></div>
+		<div class="kv"><span title="差模辐射估算：每 1 mA 谐波电流、3 m 法、含地面反射；B 类限值 40 dBμV/m（30–230 MHz）">辐射估算（100 MHz，每 mA）</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
+		<p class="note">附加电感 ΔL：和"同样的端点、下方是完整铜皮、换层处就近回流"的理想情况相比多出来的部分，只反映布局本身的问题。鼠标停在各项上有解释。</p>`;
 	renderStack(a);
 	// 问题
 	$('#icount').textContent = a.issues.length ? `(${a.issues.length})` : '';
+	const SEV_WORD = { high: '严重', medium: '注意', low: '提示' } as const;
 	$('#issues').innerHTML = a.issues.length
-		? a.issues.map((i, k) => `<li class="${i.severity}" data-k="${k}"><span class="sev">${SEV_LABEL[i.severity]}</span><div><b>${KIND_LABEL[i.kind] ?? i.kind}</b> ${esc(i.message)}</div><button data-k="${k}">定位</button></li>`).join('')
+		? a.issues.map((i, k) => {
+			const t = ISSUE_TEXT[i.kind];
+			return `<li class="${i.severity}" data-k="${k}"><span class="sev">${k + 1}</span><div><b>${esc(t?.title ?? KIND_LABEL[i.kind] ?? i.kind)}</b> <em>${SEV_WORD[i.severity]}</em><div class="why">${esc(i.message)}</div>${t && i.severity !== 'low' ? `<div class="fix">${esc(t.fix)}</div>` : ''}</div><button data-k="${k}">定位</button></li>`;
+		}).join('')
 		: '<li class="none">没有发现回流问题 ✓</li>';
 	$('#issues').querySelectorAll('button').forEach((b) => b.addEventListener('click', (e) => {
 		e.stopPropagation();
@@ -261,6 +272,14 @@ function selectNet(net: string): void {
 	void analyze();
 }
 
+/** 扫描表里的一列结论（与控制条的判定规则一致） */
+function scanVerdict(r: ScanRow): string {
+	const dl = r.deltaLnH;
+	const level: VerdictLevel = !r.ok ? 'na' : r.high || (dl !== undefined && dl >= 1.5) ? 'bad' : r.medium || (dl !== undefined && dl >= 0.5) ? 'warn' : dl !== undefined && dl >= 0.2 ? 'ok' : 'good';
+	const label = { good: '优秀', ok: '良好', warn: '一般', bad: '较差', na: '—' }[level];
+	return `<span class="pill" style="background:${VERDICT_COLOR[level]}">${label}</span>`;
+}
+
 async function runScan(): Promise<void> {
 	$('#scanPanel').classList.remove('hidden');
 	const body = $('#scanBody');
@@ -268,7 +287,7 @@ async function runScan(): Promise<void> {
 	const rows: ScanRow[] = [];
 	const draw = (): void => {
 		const sorted = [...rows].sort((p, q) => (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
-		body.innerHTML = sorted.map((r) => `<tr data-net="${esc(r.net)}"><td>${esc(r.net)}</td><td class="${(r.deltaLnH ?? 0) > 1 ? 'bad' : (r.deltaLnH ?? 0) > 0.2 ? 'warn' : 'good'}">${r.deltaLnH === undefined ? '—' : r.deltaLnH.toFixed(2)}</td><td>${r.loopAreaMm2?.toFixed(1) ?? '—'}</td><td>${r.detourMm.toFixed(1)}</td><td>${r.high || ''}</td><td>${r.medium || ''}</td><td>${r.low || ''}</td><td class="msg">${esc(r.top ?? '')}</td></tr>`).join('');
+		body.innerHTML = sorted.map((r) => `<tr data-net="${esc(r.net)}"><td>${scanVerdict(r)}</td><td>${esc(r.net)}</td><td class="${(r.deltaLnH ?? 0) > 1 ? 'bad' : (r.deltaLnH ?? 0) > 0.2 ? 'warn' : 'good'}">${r.deltaLnH === undefined ? '—' : r.deltaLnH.toFixed(2)}</td><td>${r.loopAreaMm2?.toFixed(1) ?? '—'}</td><td>${r.detourMm.toFixed(1)}</td><td>${r.high || ''}</td><td>${r.medium || ''}</td><td>${r.low || ''}</td><td class="msg">${esc(r.top ?? '')}</td></tr>`).join('');
 		body.querySelectorAll('tr').forEach((tr) => tr.addEventListener('click', () => {
 			$('#scanPanel').classList.add('hidden');
 			selectNet((tr as HTMLElement).dataset.net!);

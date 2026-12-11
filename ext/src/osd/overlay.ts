@@ -3,9 +3,14 @@
  * 每帧从 PcbView 读取视图变换（约 0.3 ms），把回流热力图、流动的流线和标记画在板子对应位置上；
  * 只有视图变化、内容变化或动画到点（约 30 帧/秒）时才重画。
  * 不向工程写入任何东西、不切换图层、不占撤销记录，可以边看边布线。
+ *
+ * 图上自带说明（面向新手，每张图都标注，不靠一次性的引导）：
+ * 计算范围的左上角标明"哪层铜、什么频率"，每个问题点旁有一句话说明，建议补的元件旁写明补什么，
+ * 左下角常驻图例。
  */
 import type { NetAnalysis } from '../../../core/src/analyze.ts';
-import { heatBitmap, buildStreamlines, SEV_COLOR, type Streamline } from '../shared/viz.ts';
+import { heatBitmap, buildStreamlines, osdColor, SEV_COLOR, type Streamline } from '../shared/viz.ts';
+import { ISSUE_TEXT, LEGEND } from '../shared/explain.ts';
 import { sameXf, type PcbView, type ViewXf } from './view.ts';
 import type { Fix } from '../../../core/src/optimize.ts';
 
@@ -19,6 +24,16 @@ export interface OverlayStats {
 /** 流动虚线：短划 + 间隔（px）、前进速度（px/ms） */
 const DASH = [6, 10];
 const DASH_SPEED = 0.03;
+const FONT = '"Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif';
+
+export interface OverlayLabels {
+	/** 计算范围左上角的说明，例如"L2 GND 上的回流 · 高频极限" */
+	caption: string;
+	/** 正在预览修复后的结果 */
+	preview: boolean;
+	/** 左下角图例 */
+	legend: boolean;
+}
 
 export class Overlay {
 	readonly el: HTMLCanvasElement;
@@ -41,6 +56,7 @@ export class Overlay {
 	private dpr = 1;
 	private draws: number[] = [];
 	private fixes: Fix[] = [];
+	private labels: OverlayLabels = { caption: '', preview: false, legend: true };
 
 	constructor(view: PcbView) {
 		this.view = view;
@@ -98,6 +114,11 @@ export class Overlay {
 	}
 
 	invalidate(): void {
+		this.dirty = true;
+	}
+
+	setLabels(l: Partial<OverlayLabels>): void {
+		this.labels = { ...this.labels, ...l };
 		this.dirty = true;
 	}
 
@@ -207,6 +228,8 @@ export class Overlay {
 		ctx.lineDashOffset = 0;
 		ctx.strokeRect(Math.min(qx0, qx1), Math.min(qy0, qy1), Math.abs(qx1 - qx0), Math.abs(qy1 - qy0));
 		ctx.setLineDash([]);
+		const regionTop = Math.min(qy0, qy1);
+		const regionLeft = Math.min(qx0, qx1);
 
 		// 流线：深色描边 + 白色流动虚线；缩得很小时（< 2 px/mm）流线挤成一团，不画
 		if (this.streams.length && pxPerMm >= 2) {
@@ -267,29 +290,173 @@ export class Overlay {
 			ctx.lineWidth = 2;
 			ctx.stroke();
 		}
-		// 问题编号（与控制条里的列表编号一致）
+		ctx.globalAlpha = 1;
+		const placed: Array<[number, number, number, number]> = [];
+		// 问题点：编号圆点（与控制条列表一致）+ 一句话说明
 		a.issues.forEach((iss, i) => {
 			if (iss.severity === 'low') return;
 			const [px, py] = S(iss.x, iss.y);
+			if (px < -20 || py < -20 || px > cw + 20 || py > ch + 20) return;
+			const c = SEV_COLOR[iss.severity];
+			this.callout(px, py, `${i + 1}  ${ISSUE_TEXT[iss.kind]?.short ?? iss.kind}`, c, placed, cw, ch, 9);
 			ctx.beginPath();
 			ctx.arc(px, py, 9, 0, Math.PI * 2);
-			ctx.fillStyle = SEV_COLOR[iss.severity];
+			ctx.fillStyle = c;
 			ctx.fill();
 			ctx.strokeStyle = 'rgba(0,0,0,0.6)';
 			ctx.lineWidth = 1;
 			ctx.stroke();
 			ctx.fillStyle = '#111';
-			ctx.font = 'bold 11px system-ui, sans-serif';
+			ctx.font = `bold 11px ${FONT}`;
 			ctx.textAlign = 'center';
 			ctx.textBaseline = 'middle';
 			ctx.fillText(String(i + 1), px, py + 0.5);
 		});
+		if (this.fixes.length) this.paintFixes(S, pxPerMm, placed, cw, ch);
+		// 计算范围左上角：哪层铜、什么频率（预览修复后时醒目提示）
+		const cap = this.labels.preview ? `预览：补上建议的元件之后 · ${this.labels.caption}` : this.labels.caption;
+		if (cap) {
+			const x = Math.max(4, Math.min(regionLeft, cw - 8));
+			const y = Math.max(22, regionTop);
+			this.tag(x, y - 21, cap, this.labels.preview ? '#39ff88' : 'rgba(255,255,255,0.25)', this.labels.preview ? '#cfffe0' : '#cfd8e3', 11.5);
+		}
+		if (this.labels.legend) this.paintLegend(ch);
+	}
+
+	/** 圆角文字标签，返回宽高 */
+	private tag(x: number, y: number, text: string, border: string, color = '#fff', size = 12): [number, number] {
+		const { ctx } = this;
+		ctx.font = `${size}px ${FONT}`;
+		const w = Math.ceil(ctx.measureText(text).width) + 14;
+		const h = Math.round(size + 9);
+		ctx.beginPath();
+		ctx.roundRect(x, y, w, h, 5);
+		ctx.fillStyle = 'rgba(13,17,23,0.86)';
+		ctx.fill();
+		ctx.strokeStyle = border;
+		ctx.lineWidth = 1;
+		ctx.stroke();
+		ctx.fillStyle = color;
+		ctx.textAlign = 'left';
+		ctx.textBaseline = 'middle';
+		ctx.fillText(text, x + 7, y + h / 2 + 0.5);
+		return [w, h];
+	}
+
+	/** 带引线的说明标签：放在点的右上方，与已放的标签重叠时往下错开，不出画布 */
+	private callout(px: number, py: number, text: string, color: string, placed: Array<[number, number, number, number]>, cw: number, ch: number, r: number): void {
+		const { ctx } = this;
+		ctx.font = `12px ${FONT}`;
+		const w = Math.ceil(ctx.measureText(text).width) + 14;
+		const h = 21;
+		let x = px + r + 14;
+		let y = py - r - h - 6;
+		if (x + w > cw - 4) x = px - r - 14 - w;
+		x = Math.max(4, x);
+		y = Math.max(4, Math.min(y, ch - h - 4));
+		const hit = (): boolean => placed.some(([X, Y, W, H]) => x < X + W + 4 && x + w + 4 > X && y < Y + H + 3 && y + h + 3 > Y);
+		for (let k = 0; k < 12 && hit(); k++) y += h + 4;
+		placed.push([x, y, w, h]);
+		ctx.beginPath();
+		ctx.moveTo(px, py);
+		ctx.lineTo(x < px ? x + w : x, y + h / 2);
+		ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+		ctx.lineWidth = 3;
+		ctx.stroke();
+		ctx.strokeStyle = color;
+		ctx.lineWidth = 1.2;
+		ctx.stroke();
+		this.tag(x, y, text, color);
+	}
+
+	/** 左下角常驻图例：说明颜色、线条、圆圈各代表什么 */
+	private paintLegend(ch: number): void {
+		const { ctx } = this;
+		const items = LEGEND.filter((it) => it.key !== 'fix' || this.fixes.length);
+		const pad = 9;
+		const lh = 19;
+		const w = 226;
+		const h = pad * 2 + 20 + items.length * lh;
+		// 画布四周压着标尺（左、上）和图层栏（下），留出边距
+		const x0 = 30;
+		const y0 = ch - h - 50;
 		ctx.globalAlpha = 1;
-		if (this.fixes.length) this.paintFixes(S, pxPerMm);
+		ctx.beginPath();
+		ctx.roundRect(x0, y0, w, h, 8);
+		ctx.fillStyle = 'rgba(13,17,23,0.84)';
+		ctx.fill();
+		ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+		ctx.lineWidth = 1;
+		ctx.stroke();
+		ctx.fillStyle = '#fff';
+		ctx.font = `bold 12px ${FONT}`;
+		ctx.textAlign = 'left';
+		ctx.textBaseline = 'middle';
+		ctx.fillText('图例', x0 + pad, y0 + pad + 8);
+		ctx.fillStyle = '#7d8a97';
+		ctx.font = `11px ${FONT}`;
+		ctx.fillText('点控制条上的 ? 看说明，⚙ 里可关闭', x0 + pad + 32, y0 + pad + 8);
+		items.forEach((it, k) => {
+			const cy = y0 + pad + 20 + k * lh + lh / 2;
+			const ix = x0 + pad;
+			ctx.setLineDash([]);
+			switch (it.key) {
+				case 'heat': {
+					const gr = ctx.createLinearGradient(ix, 0, ix + 28, 0);
+					for (const u of [0, 0.3, 0.6, 0.85, 1]) {
+						const [r, g, b] = osdColor(u);
+						gr.addColorStop(u, `rgb(${r},${g},${b})`);
+					}
+					ctx.fillStyle = gr;
+					ctx.beginPath();
+					ctx.roundRect(ix, cy - 4, 28, 8, 3);
+					ctx.fill();
+					break;
+				}
+				case 'flow':
+				case 'trace':
+					ctx.beginPath();
+					ctx.moveTo(ix, cy);
+					ctx.lineTo(ix + 28, cy);
+					ctx.strokeStyle = '#fff';
+					ctx.lineWidth = it.key === 'flow' ? 1.5 : 2;
+					if (it.key === 'flow') ctx.setLineDash([5, 4]);
+					ctx.stroke();
+					ctx.setLineDash([]);
+					if (it.key === 'flow') {
+						ctx.beginPath();
+						ctx.moveTo(ix + 24, cy - 3.5);
+						ctx.lineTo(ix + 29, cy);
+						ctx.lineTo(ix + 24, cy + 3.5);
+						ctx.stroke();
+					}
+					break;
+				default: {
+					ctx.beginPath();
+					ctx.arc(ix + 14, cy, 6, 0, Math.PI * 2);
+					if (it.key === 'issue') {
+						ctx.fillStyle = SEV_COLOR.high;
+						ctx.fill();
+					}
+					else {
+						ctx.strokeStyle = it.key === 'term' ? '#70f0ff' : it.key === 'xfer' ? '#2ed573' : '#39ff88';
+						ctx.lineWidth = 2;
+						if (it.key === 'fix') ctx.setLineDash([3, 2]);
+						ctx.stroke();
+						ctx.setLineDash([]);
+					}
+				}
+			}
+			ctx.fillStyle = '#d7dee7';
+			ctx.font = `11.5px ${FONT}`;
+			ctx.textAlign = 'left';
+			ctx.textBaseline = 'middle';
+			ctx.fillText(it.text, ix + 38, cy + 0.5);
+		});
 	}
 
 	/** 建议补的电容 / 过孔：亮绿色虚线外形，缩得很小时外加一个定位圈 */
-	private paintFixes(S: (x: number, y: number) => [number, number], pxPerMm: number): void {
+	private paintFixes(S: (x: number, y: number) => [number, number], pxPerMm: number, placed: Array<[number, number, number, number]>, cw: number, ch: number): void {
 		const { ctx } = this;
 		const GREEN = '#39ff88';
 		const poly = (pts: Array<[number, number]>): void => {
@@ -340,8 +507,11 @@ export class Overlay {
 				ctx.fillStyle = 'rgba(57,255,136,0.35)';
 				ctx.fill();
 				ctx.strokeStyle = GREEN;
+				ctx.lineWidth = 1.5;
 				ctx.stroke();
 			}
+			const what = f.kind === 'cap' ? `建议补 100nF 电容（${f.at.nets.join('–')}）` : `建议补 ${f.at.nets[0] ?? ''} 过孔`;
+			this.callout(cx, cy, what, GREEN, placed, cw, ch, ring);
 		}
 	}
 }

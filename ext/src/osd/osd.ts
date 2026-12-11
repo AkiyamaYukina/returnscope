@@ -10,7 +10,7 @@ import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import { Engine } from '../panel/engine.ts';
 import { extractBoard, readSelection, locate } from '../panel/extract.ts';
-import { FREQS } from '../shared/viz.ts';
+import { FREQS, FREQ_LABEL } from '../shared/viz.ts';
 import { NativeLayer } from './native.ts';
 import { ImageLayer } from './image.ts';
 import { Overlay } from './overlay.ts';
@@ -56,7 +56,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false } };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false } };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -74,9 +74,15 @@ export class Osd {
 				this.clearFix();
 				void this.analyze();
 			},
+			onLegend: (on) => {
+				this.state.legend = on;
+				this.overlay?.setLabels({ legend: on });
+				this.render();
+			},
 			onFix: () => void this.suggestFixes(),
 			onFixPreview: (on) => {
 				this.state.fix.preview = on;
+				this.render();
 				void this.draw();
 			},
 			onTransparency: (v) => {
@@ -177,6 +183,7 @@ export class Osd {
 		this.overlay.mount();
 		this.overlay.set(this.shown(), this.state.plane);
 		this.overlay.setFixes(this.state.fix.report?.fixes ?? null);
+		this.overlay.setLabels(this.overlayLabels());
 		return true;
 	}
 
@@ -358,7 +365,7 @@ export class Osd {
 			this.state.plane = best;
 		}
 		if (!a.ok) this.state.message = a.warnings[0] ?? a.issues[0]?.message ?? '该网络无法求解';
-		else if (a.warnings.length) this.state.message = `⚠ ${a.warnings[0]}`;
+		else if (a.warnings.some((w) => !w.startsWith('网格'))) this.state.message = `⚠ ${a.warnings.find((w) => !w.startsWith('网格'))}`;
 		else this.state.message = '';
 		this.render();
 		await this.draw();
@@ -391,6 +398,19 @@ export class Osd {
 		await this.draw();
 	}
 
+	/** 叠加层上的说明：哪层铜、什么频率、是否在预览修复后 */
+	private overlayLabels(): { caption: string; preview: boolean; legend: boolean } {
+		const a = this.analysis;
+		const p = a?.planes[this.state.plane];
+		const layer = p ? `${p.name}${p.net && !p.name.toUpperCase().includes(p.net.toUpperCase()) ? `（${p.net}）` : ''}` : '';
+		const fx = this.state.fix;
+		return {
+			caption: p ? `${layer} 上的回流 · ${FREQ_LABEL[this.state.freqIdx]}` : '',
+			preview: !!(fx.preview && fx.report && fx.report.net === a?.net),
+			legend: this.state.legend,
+		};
+	}
+
 	/** 叠加层上显示的分析：预览修复后时用修复后的结果 */
 	private shown(): NetAnalysis | null {
 		const r = this.state.fix.report;
@@ -404,6 +424,7 @@ export class Osd {
 		if (this.state.mode === 'overlay') {
 			this.overlay?.set(a, this.state.plane);
 			this.overlay?.setFixes(this.state.fix.report?.fixes ?? null);
+			this.overlay?.setLabels(this.overlayLabels());
 			this.state.drawInfo = this.analysis ? this.overlayInfo() : '';
 		}
 		else if (this.state.mode === 'color') {
