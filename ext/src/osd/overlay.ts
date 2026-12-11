@@ -23,6 +23,10 @@ export class Overlay {
 	showStreams = true;
 	animate = true;
 	showMarkers = true;
+	/** 叠加层的像素密度：1 = 按 CSS 像素渲染（比按屏幕物理像素渲染省一半以上的填充量，热力图本身是平滑的，看不出差别） */
+	quality = 1;
+	private lastAnim = 0;
+	private wasInteracting = false;
 
 	constructor(host: HostView) {
 		this.host = host;
@@ -73,6 +77,13 @@ export class Overlay {
 		this.dirty = true;
 	}
 
+	/** 视图变化时立即重绘（与编辑器的重绘落在同一帧，叠加层不拖尾） */
+	redraw(): void {
+		if (!this.syncRect()) return;
+		this.dirty = false;
+		this.draw();
+	}
+
 	/** 立即同步位置并重绘（窗口在后台时动画帧不触发，测试与截图用） */
 	renderNow(): boolean {
 		this.lastRect = '';
@@ -89,7 +100,7 @@ export class Overlay {
 			if (this.el.style.display !== 'none') this.el.style.display = 'none';
 			return false;
 		}
-		const dpr = window.devicePixelRatio || 1;
+		const dpr = this.quality;
 		const key = `${r.left},${r.top},${r.width},${r.height},${dpr}`;
 		if (key !== this.lastRect) {
 			this.lastRect = key;
@@ -111,18 +122,30 @@ export class Overlay {
 	}
 
 	private tick(): void {
-		if (!this.syncRect()) return;
-		const animating = this.animate && this.showStreams && this.streams.length > 0 && !!this.host.view;
-		if (animating) this.dash = (this.dash + 0.5) % 1000;
-		if (this.dirty || animating) {
+		if (document.hidden || !this.syncRect()) return;
+		const now = performance.now();
+		const interacting = this.host.interacting;
+		// 缩放/拖动刚结束：补画一次完整内容（交互期间不画流线）
+		if (this.wasInteracting && !interacting) this.dirty = true;
+		this.wasInteracting = interacting;
+		if (this.dirty) {
 			this.dirty = false;
+			this.lastAnim = now;
+			this.draw();
+			return;
+		}
+		// 流线动画限制在约 15 帧/秒，交互期间暂停，把主线程让给编辑器
+		const animating = this.animate && this.showStreams && this.streams.length > 0 && !!this.host.view && !interacting;
+		if (animating && now - this.lastAnim >= 66) {
+			this.lastAnim = now;
+			this.dash = (this.dash + 2) % 1000;
 			this.draw();
 		}
 	}
 
 	private draw(): void {
 		const { ctx, el, host } = this;
-		const dpr = window.devicePixelRatio || 1;
+		const dpr = this.quality;
 		ctx.setTransform(1, 0, 0, 1, 0, 0);
 		ctx.clearRect(0, 0, el.width, el.height);
 		const a = this.a;
@@ -145,8 +168,8 @@ export class Overlay {
 		ctx.setLineDash([4, 4]);
 		ctx.strokeRect(x0, y0, w * k, h * k);
 		ctx.setLineDash([]);
-		// 流线：深色描边 + 白色流动虚线，在红色铜皮上也清晰
-		if (this.showStreams) {
+		// 流线：深色描边 + 白色流动虚线，在红色铜皮上也清晰（缩放/拖动过程中不画，保证跟手）
+		if (this.showStreams && !host.interacting) {
 			ctx.lineCap = 'round';
 			ctx.lineJoin = 'round';
 			for (const st of this.streams) {

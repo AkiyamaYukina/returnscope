@@ -57,7 +57,7 @@ export class Osd {
 		this.overlay.opacity = this.state.opacity;
 		this.overlay.showStreams = this.state.streams;
 		this.overlay.mount();
-		this.host.onChange = () => this.overlay?.invalidate();
+		this.host.onChange = () => this.overlay?.redraw();
 		this.hud = new Hud({
 			onFreq: (i) => {
 				this.state.freqIdx = i;
@@ -141,12 +141,12 @@ export class Osd {
 			});
 		}
 		catch { /* 事件接口不可用时靠下面的轮询 */ }
-		// 兜底：轮询选中（事件接口为 BETA）
+		// 兜底：轮询选中（事件接口为 BETA）；窗口在后台或正在交互时不查
 		this.timers.push(window.setInterval(async () => {
-			if (!this.enabled || this.busy || !this.host.visible || Date.now() - this.lastEvent < 4000) return;
+			if (!this.enabled || this.busy || document.hidden || !this.host.visible || this.host.interacting || Date.now() - this.lastEvent < 4000) return;
 			const sel = await readSelection();
 			if (sel.net) void this.selectNet(sel.net);
-		}, 1500));
+		}, 2000));
 	}
 
 	private setMessage(msg: string): void {
