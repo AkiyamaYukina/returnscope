@@ -44,6 +44,8 @@ export interface SolveOptions {
 	tol?: number;
 	maxIter?: number;
 	precond?: 'fft' | 'jacobi';
+	/** 复用已算好的直流特解（与 planes 一一对应；几何与注入不变时直流解与频率无关） */
+	dc?: DcResult[];
 }
 
 export interface PlaneSolution {
@@ -141,7 +143,7 @@ export function solve(ctx: SolverContext, planes: PlaneInput[], paths: CurrentPa
 
 	// 1) 拓扑 + 直流特解
 	const topos = planes.map((p) => buildTopology(g, p.copper));
-	const dcs = planes.map((p, i) => solveDc(g, p.copper, topos[i], p.sources));
+	const dcs = planes.map((p, i) => (opts.dc && opts.dc.length === P ? opts.dc[i] : solveDc(g, p.copper, topos[i], p.sources)));
 	T.dc = now() - t0;
 
 	// 2) 外场通量 Φext_i = Σ_j K_{|zi−zj|}∗Γdc_j + Σ_z K_{|zi−z|}∗Γpath_z

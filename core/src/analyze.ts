@@ -5,7 +5,8 @@
 import type { BoardModel, CopperLayer, Pad, Region, Track } from './board.ts';
 import { LAYER_MULTI } from './board.ts';
 import { makeGrid, type Grid } from './grid.ts';
-import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution } from './solver.ts';
+import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
+import type { DcResult } from './dc.ts';
 import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
 import { fillRegion, fillDisk, fillCapsule, fillRings, nearestSet } from './raster.ts';
 import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
@@ -31,6 +32,16 @@ export interface AnalyzeOptions {
 	transferRadius?: number;
 	/** 只分析这些走线（例如画布中选中的） */
 	trackIds?: string[];
+	/** 跨调用缓存（同一板子、同一网络与精度下，直流解/高频解/ΔL 与频率无关，可复用） */
+	cache?: Map<string, unknown>;
+}
+
+interface CacheEntry {
+	ctx?: SolverContext;
+	labels?: string;
+	dc?: DcResult[];
+	hf?: SolveResult;
+	deltaL?: number;
 }
 
 export type IssueKind = 'split-crossing' | 'plane-edge' | 'no-return-via' | 'far-return-via' | 'no-reference' | 'disconnected' | 'far-ground' | 'unrouted';
@@ -119,6 +130,10 @@ interface Loc {
 	x: number;
 	y: number;
 	w: number;
+	/** 去耦电容：各网络一侧的焊盘位置（GND 侧注入 GND 平面，电源侧注入电源平面） */
+	perNet?: Record<string, [number, number]>;
+	/** 电容本体所在铜层高度（mm） */
+	capZ?: number;
 }
 
 class UnionFind {
@@ -190,6 +205,12 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const warnings: string[] = [];
 	const issues: Issue[] = [];
 	const stack = board.stackup;
+	const cacheKey = JSON.stringify({ net, maxNodes, cellsPerH, I, d: opts.driverPadId ?? '', t: opts.trackIds ?? null, rTerm, rTr });
+	let entry = opts.cache?.get(cacheKey) as CacheEntry | undefined;
+	if (opts.cache && !entry) {
+		entry = {};
+		opts.cache.set(cacheKey, entry);
+	}
 	const layerById = new Map(stack.copper.map((c) => [c.id, c]));
 	const empty = (msg: string): NetAnalysis => ({
 		net,
@@ -396,6 +417,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		}
 	});
 	const planeNetOf = (pl: number): string => refPlanes.get(pl)?.net ?? '';
+	const padById = new Map(board.pads.map((p) => [p.id, p]));
 	/** 端点的地连接：就近的平面网络过孔/通孔焊盘（10 mm 内取最近，超出 rTerm 时提示） */
 	const groundLocs = (px: number, py: number, pl: number): { locs: Loc[]; dist: number } => {
 		const gnet = planeNetOf(pl);
@@ -425,21 +447,21 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	/** 平面 A↔B 之间的回流转移位置（同网络：该网络过孔；不同网络：两网络间的去耦电容） */
 	const transferLocs = (px: number, py: number, planes: number[]): { locs: Loc[]; dist: number } => {
 		const nets = [...new Set(planes.map(planeNetOf))];
-		const cands: Array<{ x: number; y: number; s: number; cap: boolean }> = [];
+		const cands: Array<{ x: number; y: number; s: number; cap: boolean; perNet?: Record<string, [number, number]>; capZ?: number }> = [];
 		if (nets.length === 1) {
 			for (const v of board.vias) if (v.net === nets[0]) cands.push({ x: v.x, y: v.y, s: Math.hypot(v.x - px, v.y - py), cap: false });
 			for (const p of board.pads) if (p.net === nets[0] && p.layer === LAYER_MULTI) cands.push({ x: p.x, y: p.y, s: Math.hypot(p.x - px, p.y - py), cap: false });
 		}
 		else {
 			const netSet = new Set(nets);
+			// 只认两脚器件（去耦/跨接电容），IC 的电源/地引脚不算回流转移通路
 			for (const comp of board.components) {
-				const cp = comp.padIds.map((id) => board.pads.find((p) => p.id === id)).filter(Boolean) as Pad[];
-				const cn = new Set(cp.map((p) => p.net));
-				if ([...netSet].every((n) => cn.has(n))) {
-					const x = cp.reduce((s, p) => s + p.x, 0) / cp.length;
-					const y = cp.reduce((s, p) => s + p.y, 0) / cp.length;
-					cands.push({ x, y, s: Math.hypot(x - px, y - py), cap: true });
-				}
+				if (comp.padIds.length !== 2) continue;
+				const cp = comp.padIds.map((id) => padById.get(id)).filter(Boolean) as Pad[];
+				if (cp.length !== 2 || !cp.every((p) => netSet.has(p.net)) || cp[0].net === cp[1].net) continue;
+				const x = (cp[0].x + cp[1].x) / 2;
+				const y = (cp[0].y + cp[1].y) / 2;
+				cands.push({ x, y, s: Math.hypot(x - px, y - py), cap: true, perNet: { [cp[0].net]: [cp[0].x, cp[0].y], [cp[1].net]: [cp[1].x, cp[1].y] }, capZ: (layerById.get(comp.layer) ?? stack.copper[0]).z });
 			}
 		}
 		if (!cands.length) return { locs: [], dist: Infinity };
@@ -455,11 +477,12 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		const Ls = use.map((c) => ((MU0 * hpp) / Math.PI) * Math.log(Math.max(c.s, 2 * rv) / rv) + (c.cap ? 0.7e-9 : 0));
 		const inv = Ls.map((l) => 1 / l);
 		const sum = inv.reduce((a, b) => a + b, 0);
-		return { locs: use.map((c, k) => ({ x: c.x, y: c.y, w: inv[k] / sum })), dist };
+		return { locs: use.map((c, k) => ({ x: c.x, y: c.y, w: inv[k] / sum, perNet: c.perNet, capZ: c.capZ })), dist };
 	};
 	const sourcesMm = new Map<number, Array<{ x: number; y: number; current: number; kind: 'terminal' | 'transfer' }>>();
 	const idealMm = new Map<number, Array<{ x: number; y: number; current: number }>>();
-	const transfers: Array<{ x: number; y: number; z1: number; z2: number; current: number }> = [];
+	const transferSegs: Segment3[] = [];
+	const capPaths: CurrentPath[] = [];
 	const terminalsXY: Array<{ px: number; py: number; gx: number; gy: number; pl: number; current: number }> = [];
 	for (const pl of refPlanes.keys()) {
 		sourcesMm.set(pl, []);
@@ -498,16 +521,31 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			}
 			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
 			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个` });
-			for (const [pl, v] of nz) for (const l of tl.locs) sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'transfer' });
-			// 竖直转移电流（用于偶极矩）：从净流出平面流向净流入平面
+			for (const [pl, v] of nz) {
+				for (const l of tl.locs) {
+					const [lx, ly] = l.perNet?.[planeNetOf(pl)] ?? [l.x, l.y];
+					sourcesMm.get(pl)!.push({ x: lx, y: ly, current: v * l.w, kind: 'transfer' });
+				}
+			}
+			// 转移电流从净流出平面 pb 经过孔/电容流向净流入平面 pa：
+			// 缝合过孔为一段竖直电流；去耦电容为"上孔 → 电容本体（水平）→ 下孔"
 			const zOf = (pl: number): number => layerById.get(pl)!.z * M;
+			const pos = nz.filter(([, v]) => v > 0);
+			const neg = nz.filter(([, v]) => v < 0);
+			const posSum = pos.reduce((s, [, v]) => s + v, 0);
 			for (const l of tl.locs) {
-				const pos = nz.filter(([, v]) => v > 0);
-				const neg = nz.filter(([, v]) => v < 0);
 				for (const [pa, va] of pos) {
 					for (const [pb, vb] of neg) {
-						const share = (va * -vb) / nz.filter(([, v]) => v > 0).reduce((s, [, v]) => s + v, 0);
-						transfers.push({ x: l.x * M, y: l.y * M, z1: zOf(pb), z2: zOf(pa), current: share * l.w });
+						const cur = ((va * -vb) / posSum) * l.w;
+						const [xb, yb] = l.perNet?.[planeNetOf(pb)] ?? [l.x, l.y];
+						const [xa, ya] = l.perNet?.[planeNetOf(pa)] ?? [l.x, l.y];
+						if (l.perNet && l.capZ !== undefined) {
+							const zc = l.capZ * M;
+							transferSegs.push({ x1: xb * M, y1: yb * M, z1: zOf(pb), x2: xb * M, y2: yb * M, z2: zc, current: cur });
+							capPaths.push({ z: zc, current: cur, points: [xb * M, yb * M, xa * M, ya * M] });
+							transferSegs.push({ x1: xa * M, y1: ya * M, z1: zc, x2: xa * M, y2: ya * M, z2: zOf(pa), current: cur });
+						}
+						else transferSegs.push({ x1: xb * M, y1: yb * M, z1: zOf(pb), x2: xa * M, y2: ya * M, z2: zOf(pa), current: cur });
 					}
 				}
 			}
@@ -593,7 +631,15 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	for (const pl of planeIds) masks.set(pl, planeMask(board, grid, pl, outlineMask));
 
 	// ---- 6. 求解 ----
-	const ctx = new SolverContext(grid);
+	const gridKey = `${grid.x0}|${grid.y0}|${grid.d}|${grid.nx}|${grid.ny}`;
+	if (entry && (entry.labels?.split('#')[0] ?? '') !== gridKey) {
+		entry.ctx = undefined;
+		entry.dc = undefined;
+		entry.hf = undefined;
+		entry.deltaL = undefined;
+	}
+	const ctx = entry?.ctx ?? new SolverContext(grid);
+	if (entry) entry.ctx = ctx;
 	const snapR = Math.ceil(0.6 / d);
 	const buildPlanes = (useIdeal: boolean): { inputs: PlaneInput[]; failed: number[] } => {
 		const inputs: PlaneInput[] = [];
@@ -634,17 +680,20 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		const pad = [...padOfRoot.values()].find((p) => Math.hypot(p.x - tm.px, p.y - tm.py) < 1e-6);
 		return (layerById.get(pad && pad.layer !== LAYER_MULTI ? pad.layer : tracks[0].layer)?.z ?? 0) * M;
 	};
-	const pathsAct: CurrentPath[] = [...paths];
+	const pathsIdeal: CurrentPath[] = [...paths];
 	for (const tm of terminalsXY) {
 		if (Math.hypot(tm.gx - tm.px, tm.gy - tm.py) < 1e-9) continue;
-		pathsAct.push({ z: terminalZ(tm), current: tm.current, points: [tm.px * M, tm.py * M, tm.gx * M, tm.gy * M] });
+		pathsIdeal.push({ z: terminalZ(tm), current: tm.current, points: [tm.px * M, tm.py * M, tm.gx * M, tm.gy * M] });
 	}
+	const pathsAct: CurrentPath[] = [...pathsIdeal, ...capPaths];
 	let { inputs, failed } = buildPlanes(false);
 	for (const pl of failed) {
 		const s = sourcesMm.get(pl)![0];
 		issues.push({ kind: 'disconnected', severity: 'high', layer: pl, x: s?.x ?? 0, y: s?.y ?? 0, message: `${layerById.get(pl)!.name} 在回流注入点附近没有铜皮` });
 	}
-	let res = solve(ctx, inputs, pathsAct, { freq });
+	const labelKey = `${gridKey}#${inputs.map((p) => p.label).join(',')}`;
+	const cachedDc = entry?.labels === labelKey ? entry.dc : undefined;
+	let res = solve(ctx, inputs, pathsAct, { freq, dc: cachedDc });
 	// 直流不连通：源/汇落在不同铜块 → 该平面没有回流通路
 	const badPlanes = res.planes.map((p, i) => (p.dc.ok ? -1 : i)).filter((i) => i >= 0);
 	if (badPlanes.length) {
@@ -658,8 +707,22 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	}
 	let iterations = res.iterations;
 	let converged = res.converged;
-	const hf = Number.isFinite(freq) ? solve(ctx, inputs, pathsAct, { freq: Infinity }) : res;
-	if (hf !== res) iterations += hf.iterations;
+	const finalKey = `${gridKey}#${inputs.map((p) => p.label).join(',')}`;
+	const reuse = !!entry && entry.labels === finalKey;
+	if (entry) {
+		if (!reuse) {
+			entry.hf = undefined;
+			entry.deltaL = undefined;
+		}
+		entry.labels = finalKey;
+		entry.dc = res.planes.map((p) => p.dc);
+	}
+	let hf = res;
+	if (Number.isFinite(freq)) {
+		hf = (reuse && entry?.hf) || solve(ctx, inputs, pathsAct, { freq: Infinity, dc: res.planes.map((p) => p.dc) });
+		if (!(reuse && entry?.hf)) iterations += hf.iterations;
+	}
+	if (entry) entry.hf = hf;
 
 	// ---- 7. 指标 ----
 	const planesView: PlaneView[] = [];
@@ -699,25 +762,33 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			closures.push({ x1: vx * M, y1: vy * M, z1: layerById.get(t.layer)!.z * M, x2: vx * M, y2: vy * M, z2: layerById.get(t2.layer)!.z * M, current: Math.abs(tCur[e.t]) });
 		}
 	});
-	for (const tr of transfers) closures.push({ x1: tr.x, y1: tr.y, z1: tr.z1, x2: tr.x, y2: tr.y, z2: tr.z2, current: tr.current });
+	closures.push(...transferSegs);
 	const cx = ((bb[0] + bb[2]) / 2) * M;
 	const cy = ((bb[1] + bb[3]) / 2) * M;
 	const mvec = magneticMoment(grid, hf.planes, pathsAct, closures, cx, cy);
 	metrics.loopAreaMm2 = Math.hypot(...mvec) / Math.abs(I) / (M * M);
 	metrics.emi100MHzPerMa = dBuV(loopEField(100e6, (metrics.loopAreaMm2 * M * M) * 1e-3));
-	if (opts.computeDeltaL !== false && hf.planes.length) {
+	if (opts.computeDeltaL !== false && hf.planes.length && entry?.deltaL !== undefined && reuse) metrics.deltaLnH = entry.deltaL;
+	else if (opts.computeDeltaL !== false && hf.planes.length) {
 		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I);
 		const ideal = buildPlanes(true);
 		const keep = new Set(hf.planes.map((p) => p.label));
 		const idealInputs = ideal.inputs.filter((p) => keep.has(p.label));
-		const resI = solve(ctx, idealInputs, pathsAct, { freq: Infinity });
+		const resI = solve(ctx, idealInputs, pathsIdeal, { freq: Infinity });
 		iterations += resI.iterations;
 		converged = converged && resI.converged;
-		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsAct, I);
+		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I);
 		metrics.deltaLnH = (lAct - lIdeal) * 1e9;
+		if (entry) entry.deltaL = metrics.deltaLnH;
 	}
 
 	// ---- 8. 走线级问题：跨分割、贴边 ----
+	// 信号自身过孔/通孔焊盘周围的反焊盘是必然存在的空隙，不算跨分割
+	const exPad = Math.max(board.planeClearance, 0.3) + d;
+	const ownHoles: Array<[number, number, number]> = [];
+	for (const v of vias) ownHoles.push([v.x, v.y, v.diameter / 2 + exPad]);
+	for (const p of pads) if (p.layer === LAYER_MULTI) ownHoles.push([p.x, p.y, (p.drill ?? 0.6) / 2 + 0.3 + exPad]);
+	const nearOwn = (x: number, y: number, extra: number): boolean => ownHoles.some(([hx, hy, r]) => (x - hx) ** 2 + (y - hy) ** 2 <= (r + extra) ** 2);
 	tracks.forEach((t, k) => {
 		if (tCur[k] === 0) return;
 		for (const r of refsOf.get(t.layer) ?? []) {
@@ -736,17 +807,17 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 				const i = Math.floor((x - x0) / d);
 				const j = Math.floor((y - y0) / d);
 				const inside = i >= 0 && j >= 0 && i < C && j < R;
-				const cu = inside && mask[j * C + i] === 1;
+				const cu = (inside && mask[j * C + i] === 1) || nearOwn(x, y, 0);
 				if (!cu && runStart < 0) runStart = s;
 				if (cu || s === n) {
 					if (runStart >= 0) {
 						const sEnd = cu ? s : s + 1;
 						const runLen = ((sEnd - runStart) * len) / n;
-						if (runLen >= d && (seenCopper || cu)) {
+						if (runLen > 0 && (seenCopper || cu)) {
 							const sm = (runStart + sEnd - 1) / 2;
 							issues.push({
 								kind: 'split-crossing',
-								severity: runLen > 3 * h ? 'high' : 'medium',
+								severity: runLen > 3 * h ? 'high' : runLen > h ? 'medium' : 'low',
 								layer: t.layer,
 								trackId: t.id,
 								x: t.x1 + ((t.x2 - t.x1) * sm) / n,
@@ -761,7 +832,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 				}
 				// 贴边：铜上但 3h 内有空隙
 				let nearEdge = false;
-				if (cu) {
+				if (cu && !nearOwn(x, y, 3 * h)) {
 					for (let dj = -edgeR; dj <= edgeR && !nearEdge; dj++) {
 						for (let di = -edgeR; di <= edgeR; di++) {
 							if (di * di + dj * dj > edgeR * edgeR) continue;
@@ -823,6 +894,14 @@ export function planeMask(board: BoardModel, grid: Grid, pl: number, outlineMask
 	for (const a of board.areas) {
 		if (a.layer !== pl) continue;
 		for (const r of a.regions) fillRegion(grid, mask, r, 1, M);
+		if (a.strokeWidth && a.strokeWidth > 0) {
+			for (const r of a.regions) {
+				for (const ring of [r.outer, ...r.holes]) {
+					const n = ring.length;
+					for (let i = 0, j = n - 2; i < n; j = i, i += 2) fillCapsule(grid, mask, ring[j], ring[j + 1], ring[i], ring[i + 1], a.strokeWidth / 2, 1, M);
+				}
+			}
+		}
 		if (a.kind === 'plane') {
 			for (const v of board.vias) if (v.net !== a.net) fillDisk(grid, mask, v.x, v.y, v.diameter / 2 + board.planeClearance, 0, M);
 			for (const p of board.pads) if (p.layer === LAYER_MULTI && p.net !== a.net) fillDisk(grid, mask, p.x, p.y, (p.drill ?? 0.3) / 2 + 0.15 + board.planeClearance, 0, M);

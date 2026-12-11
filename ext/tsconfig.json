@@ -2,7 +2,10 @@
 	"compilerOptions": {
 		"incremental": true,
 		"target": "ESNext",
-		"lib": ["ESNext", "DOM"],
+		"lib": [
+			"ESNext",
+			"DOM"
+		],
 		"experimentalDecorators": true,
 		"module": "ESNext",
 		"moduleResolution": "Bundler",
@@ -22,7 +25,13 @@
 		"allowSyntheticDefaultImports": true,
 		"esModuleInterop": true,
 		"forceConsistentCasingInFileNames": true,
-		"isolatedModules": true
+		"isolatedModules": true,
+		"allowImportingTsExtensions": true,
+		"noEmit": true
 	},
-	"include": ["./src/**/*", "./node_modules/@jlceda/pro-api-types/**/*"]
+	"include": [
+		"./src/**/*",
+		"../core/src/**/*",
+		"./node_modules/@jlceda/pro-api-types/**/*"
+	]
 }

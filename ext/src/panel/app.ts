@@ -1,0 +1,411 @@
+/**
+ * 回流透视面板主控。运行在嘉立创EDA 的扩展 IFrame 中（可直接访问 eda），
+ * 也可在普通浏览器打开（无 eda 时进入"回流实验室"示例板模式）。
+ */
+import { Engine } from './engine.ts';
+import { Viewer, turbo, DECADES, type HoverInfo } from './render.ts';
+import { extractBoard, readSelection, locate, highlightNet } from './extract.ts';
+import type { ScanRow } from './engine-core.ts';
+import { demoBoard } from '../../../core/src/demo.ts';
+import type { BoardModel } from '../../../core/src/board.ts';
+import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
+
+const FREQS = [0, 1e3, 1e4, 1e5, 1e6, 1e7, Infinity];
+const FREQ_LABEL = ['DC', '1 kHz', '10 kHz', '100 kHz', '1 MHz', '10 MHz', '高频极限'];
+const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
+const KIND_LABEL: Record<string, string> = {
+	'split-crossing': '跨分割',
+	'plane-edge': '贴平面边缘',
+	'no-return-via': '换层缺回流路径',
+	'far-return-via': '回流过孔偏远',
+	'no-reference': '无参考平面',
+	'disconnected': '回流不连通',
+	'far-ground': '端点地连接偏远',
+	'unrouted': '未布通',
+};
+const SEV_LABEL = { high: '高', medium: '中', low: '低' } as const;
+
+const params = new URLSearchParams(location.search);
+const hasEda = typeof eda !== 'undefined' && !!eda?.pcb_PrimitiveLine;
+
+const S = {
+	board: null as BoardModel | null,
+	version: 0,
+	nets: [] as string[],
+	net: '',
+	freqIdx: params.has('freq') ? Math.max(0, Math.min(FREQS.length - 1, Number(params.get('freq')))) : FREQS.length - 1,
+	precision: 'std',
+	analysis: null as NetAnalysis | null,
+	plane: 0,
+	cache: new Map<string, NetAnalysis>(),
+	follow: true,
+	demo: !hasEda || params.has('demo'),
+	sweeping: false,
+	busy: false,
+	queued: false,
+};
+
+const engine = new Engine(!params.has('sync'));
+const $ = <T extends HTMLElement = HTMLElement>(sel: string): T => document.querySelector(sel) as T;
+
+function esc(s: string): string {
+	return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+}
+
+function fmtFreq(f: number): string {
+	return FREQ_LABEL[FREQS.indexOf(f)] ?? `${f} Hz`;
+}
+
+function buildDom(): void {
+	document.body.innerHTML = `
+<div class="app">
+	<header>
+		<div class="brand"><b>回流透视</b><span>ReturnScope</span></div>
+		<label class="ctl">网络 <select id="net"></select></label>
+		<label class="ctl chk"><input type="checkbox" id="follow" checked> 跟随选中</label>
+		<label class="ctl freq">频率 <input type="range" id="freq" min="0" max="${FREQS.length - 1}" step="1" value="${FREQS.length - 1}"><b id="freqLabel">高频极限</b></label>
+		<button id="sweep" title="从 DC 扫到高频，观察回流从最小电阻路径收拢到最小电感路径">▶ 扫频</button>
+		<label class="ctl">精度 <select id="prec"><option value="fast">快速</option><option value="std" selected>标准</option><option value="fine">精细</option><option value="ultra">极细</option></select></label>
+		<span class="grow"></span>
+		<button id="scan">全板扫描</button>
+		<button id="refresh" title="重新读取 PCB">⟳</button>
+		<button id="demo">示例板</button>
+	</header>
+	<main>
+		<section class="view">
+			<div id="tabs" class="tabs"></div>
+			<canvas id="cv"></canvas>
+			<div id="hover" class="hover"></div>
+			<div class="legend"><div class="bar" id="bar"></div><div class="lab"><span id="lmax">峰值</span><span>×10⁻¹</span><span>×10⁻²</span><span>×10⁻³</span></div></div>
+			<div id="busy" class="busy hidden"><div class="spin"></div><span id="busyText">求解中…</span></div>
+		</section>
+		<aside>
+			<div class="card" id="metrics"></div>
+			<div class="card"><h3>层叠与参考平面</h3><div id="stack"></div></div>
+			<div class="card issues"><h3>问题 <span id="icount"></span></h3><ol id="issues"></ol></div>
+		</aside>
+	</main>
+	<footer id="status">准备中…</footer>
+	<div id="scanPanel" class="modal hidden"><div class="modal-box"><div class="modal-head"><b>全板回流扫描</b><span id="scanProg"></span><button id="scanClose">关闭</button></div><table><thead><tr><th>网络</th><th>ΔL (nH)</th><th>环路面积 (mm²)</th><th>绕行 (mm)</th><th>高</th><th>中</th><th>低</th><th>首要问题</th></tr></thead><tbody id="scanBody"></tbody></table></div></div>
+</div>`;
+	const bar = $('#bar');
+	const stops: string[] = [];
+	for (let k = 0; k <= 10; k++) {
+		const [r, g, b] = turbo(1 - k / 10);
+		stops.push(`rgb(${r},${g},${b}) ${k * 10}%`);
+	}
+	bar.style.background = `linear-gradient(to right, ${stops.join(',')})`;
+}
+
+let viewer: Viewer;
+
+function setStatus(s: string): void {
+	$('#status').textContent = s;
+}
+
+function setBusy(on: boolean, text = '求解中…'): void {
+	$('#busy').classList.toggle('hidden', !on);
+	$('#busyText').textContent = text;
+}
+
+function key(net: string, fi: number): string {
+	return `${S.version}|${net}|${fi}|${S.precision}`;
+}
+
+async function analyze(keepView = false): Promise<void> {
+	if (!S.net || !S.board) return;
+	if (S.busy) {
+		S.queued = true;
+		return;
+	}
+	const k = key(S.net, S.freqIdx);
+	let a = S.cache.get(k);
+	if (!a) {
+		S.busy = true;
+		setBusy(true, `求解 ${S.net} @ ${FREQ_LABEL[S.freqIdx]}…`);
+		try {
+			a = await engine.analyze(S.net, { freq: FREQS[S.freqIdx], maxNodes: PRECISION[S.precision] });
+			S.cache.set(k, a);
+		}
+		catch (e) {
+			setStatus(`分析失败：${(e as Error).message}`);
+		}
+		finally {
+			S.busy = false;
+			setBusy(false);
+		}
+		if (S.queued) {
+			S.queued = false;
+			void analyze(keepView);
+			return;
+		}
+	}
+	if (!a) return;
+	const sameNet = S.analysis?.net === a.net;
+	S.analysis = a;
+	if (!sameNet) S.plane = bestPlane(a);
+	viewer.set(a, S.plane, keepView && sameNet);
+	render(a);
+}
+
+function bestPlane(a: NetAnalysis): number {
+	let best = 0;
+	a.planes.forEach((p, i) => {
+		if (p.returnPathMm > a.planes[best].returnPathMm) best = i;
+	});
+	return best;
+}
+
+function render(a: NetAnalysis): void {
+	// 平面标签
+	$('#tabs').innerHTML = a.planes.map((p, i) => `<button class="${i === S.plane ? 'on' : ''}${p.ok ? '' : ' bad'}" data-i="${i}">${esc(p.name)}${p.net ? ` · ${esc(p.net)}` : ''}</button>`).join('');
+	$('#tabs').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+		S.plane = Number(b.dataset.i);
+		viewer.setPlane(S.plane);
+		render(a);
+	}));
+	const p = a.planes[S.plane];
+	$('#lmax').textContent = p ? `峰值 ${fmtK(p.field.max)}` : '峰值';
+	// 指标
+	const m = a.metrics;
+	const dl = m.deltaLnH;
+	const dlCls = dl === undefined ? '' : dl < 0.2 ? 'good' : dl < 1 ? 'warn' : 'bad';
+	const emi = m.emi100MHzPerMa;
+	$('#metrics').innerHTML = `
+		<h3>${esc(a.net)} <small>${fmtFreq(a.freq)}</small></h3>
+		<div class="kv"><span>附加环路电感 ΔL（高频）</span><b class="${dlCls}">${dl === undefined ? '—' : `${dl.toFixed(2)} nH`}</b></div>
+		<div class="kv"><span>等效环路面积（高频）</span><b>${m.loopAreaMm2 === undefined ? '—' : `${m.loopAreaMm2.toFixed(2)} mm²`}</b></div>
+		<div class="kv"><span>回流等效路径 / 走线</span><b>${m.returnPathMm.toFixed(1)} / ${m.traceLengthMm.toFixed(1)} mm</b></div>
+		<div class="kv"><span>回流绕行</span><b class="${m.detourMm > 3 ? 'warn' : ''}">+${m.detourMm.toFixed(1)} mm</b></div>
+		<div class="kv"><span title="差模辐射估算：每 1 mA 谐波电流、3 m 法、含地面反射；B 类限值 40 dBμV/m（30–230 MHz）">辐射估算 @100MHz/mA</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
+		<p class="note">ΔL 为相对"同端点 + 实心参考平面 + 换层过孔原位回流"的附加电感，只反映布局缺陷。</p>`;
+	renderStack(a);
+	// 问题
+	$('#icount').textContent = a.issues.length ? `(${a.issues.length})` : '';
+	$('#issues').innerHTML = a.issues.length
+		? a.issues.map((i, k) => `<li class="${i.severity}" data-k="${k}"><span class="sev">${SEV_LABEL[i.severity]}</span><div><b>${KIND_LABEL[i.kind] ?? i.kind}</b> ${esc(i.message)}</div><button data-k="${k}">定位</button></li>`).join('')
+		: '<li class="none">没有发现回流问题 ✓</li>';
+	$('#issues').querySelectorAll('button').forEach((b) => b.addEventListener('click', (e) => {
+		e.stopPropagation();
+		void goIssue(a.issues[Number(b.dataset.k)]);
+	}));
+	$('#issues').querySelectorAll('li[data-k]').forEach((li) => li.addEventListener('click', () => {
+		const iss = a.issues[Number((li as HTMLElement).dataset.k)];
+		viewer.centerOn(iss.x, iss.y);
+	}));
+	const warn = a.warnings.length ? ` · ⚠ ${a.warnings.join('；')}` : '';
+	setStatus(`${a.ok ? '✓' : '✗'} ${a.net} · 网格 ${a.grid.nx}×${a.grid.ny} @ ${a.grid.d.toFixed(3)} mm · ${a.solve.iterations} 次迭代 · ${a.solve.ms.toFixed(0)} ms · 引擎 ${engine.mode === 'worker' ? '后台线程' : '主线程'}${warn}`);
+}
+
+function fmtK(v: number): string {
+	return v >= 1000 ? `${(v / 1000).toFixed(2)} kA/m` : `${v.toFixed(1)} A/m`;
+}
+
+function renderStack(a: NetAnalysis): void {
+	const st = S.board?.stackup;
+	if (!st) return;
+	const sigLayers = new Set(a.refs.map((r) => r.layer));
+	const refLayers = new Map<number, string>();
+	for (const r of a.refs) for (const x of r.refs) refLayers.set(x.layerId, `${Math.round(x.fraction * 100)}%`);
+	const rows: string[] = [];
+	st.copper.forEach((c, i) => {
+		const cls = sigLayers.has(c.id) ? 'sig' : refLayers.has(c.id) ? 'ref' : '';
+		const tag = sigLayers.has(c.id) ? '信号' : refLayers.has(c.id) ? `参考 ${refLayers.get(c.id)}` : '';
+		rows.push(`<div class="cu ${cls}"><span>${esc(c.name)}</span><small>${(c.thickness * 1000).toFixed(0)} μm</small><em>${tag}</em></div>`);
+		const d = st.dielectrics[i];
+		if (d) rows.push(`<div class="di" style="height:${Math.max(10, Math.min(48, Math.sqrt(d.thickness) * 40))}px"><span>${d.thickness.toFixed(3)} mm · Dk ${d.dk.toFixed(2)}</span></div>`);
+	});
+	$('#stack').innerHTML = `<div class="stk">${rows.join('')}</div><p class="note">${esc(st.name ?? '')}${st.source === 'eda' ? '（读自 EDA）' : st.source === 'preset' ? '（预设近似值）' : ''} · 板厚 ${st.totalThickness.toFixed(2)} mm</p>`;
+}
+
+async function goIssue(i: Issue): Promise<void> {
+	viewer.centerOn(i.x, i.y);
+	if (hasEda && !S.demo) await locate(i.x, i.y, 3, i.trackId);
+}
+
+function onHover(h: HoverInfo | null): void {
+	const el = $('#hover');
+	if (!h) {
+		el.style.display = 'none';
+		return;
+	}
+	el.style.display = 'block';
+	const issue = h.issue ? `<br><b>${KIND_LABEL[h.issue.kind]}</b>：${esc(h.issue.message)}` : '';
+	el.innerHTML = `(${h.x.toFixed(2)}, ${h.y.toFixed(2)}) mm · ${h.copper ? `|K| ${fmtK(h.k)}（峰值 ${(h.rel * 100).toFixed(1)}%）` : '无铜'}${issue}`;
+}
+
+async function loadBoard(): Promise<void> {
+	setBusy(true, '读取 PCB…');
+	try {
+		if (S.demo) {
+			S.board = demoBoard();
+			setStatus('回流实验室示例板：4 层 JLC04161H-7628（L2 GND / L3 3V3）');
+		}
+		else {
+			const r = await extractBoard((msg) => setBusy(true, msg));
+			S.board = r.board;
+			if (r.warnings.length) setStatus(`⚠ ${r.warnings.join('；')}`);
+		}
+		S.version++;
+		S.cache.clear();
+		S.nets = await engine.setBoard(S.board!);
+		const sel = $<HTMLSelectElement>('#net');
+		sel.innerHTML = S.nets.map((n) => `<option>${esc(n)}</option>`).join('');
+		if (!S.nets.includes(S.net)) S.net = params.get('net') && S.nets.includes(params.get('net')!) ? params.get('net')! : S.nets.includes('CLK') ? 'CLK' : S.nets[0] ?? '';
+		if (hasEda && !S.demo) {
+			const s = await readSelection();
+			if (s.net && S.nets.includes(s.net)) S.net = s.net;
+		}
+		sel.value = S.net;
+	}
+	catch (e) {
+		setStatus(`读取 PCB 失败：${(e as Error).message}`);
+	}
+	finally {
+		setBusy(false);
+	}
+}
+
+function selectNet(net: string): void {
+	if (!net || net === S.net || !S.nets.includes(net)) return;
+	S.net = net;
+	$<HTMLSelectElement>('#net').value = net;
+	void analyze();
+}
+
+async function runScan(): Promise<void> {
+	$('#scanPanel').classList.remove('hidden');
+	const body = $('#scanBody');
+	body.innerHTML = '';
+	const rows: ScanRow[] = [];
+	const draw = (): void => {
+		const sorted = [...rows].sort((p, q) => (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
+		body.innerHTML = sorted.map((r) => `<tr data-net="${esc(r.net)}"><td>${esc(r.net)}</td><td class="${(r.deltaLnH ?? 0) > 1 ? 'bad' : (r.deltaLnH ?? 0) > 0.2 ? 'warn' : 'good'}">${r.deltaLnH === undefined ? '—' : r.deltaLnH.toFixed(2)}</td><td>${r.loopAreaMm2?.toFixed(1) ?? '—'}</td><td>${r.detourMm.toFixed(1)}</td><td>${r.high || ''}</td><td>${r.medium || ''}</td><td>${r.low || ''}</td><td class="msg">${esc(r.top ?? '')}</td></tr>`).join('');
+		body.querySelectorAll('tr').forEach((tr) => tr.addEventListener('click', () => {
+			$('#scanPanel').classList.add('hidden');
+			selectNet((tr as HTMLElement).dataset.net!);
+		}));
+	};
+	const t0 = Date.now();
+	await engine.scan({ freq: Infinity, maxNodes: 80 }, (done, total, net, row) => {
+		if (row) rows.push(row);
+		$('#scanProg').textContent = `${done}/${total} · ${net}`;
+		draw();
+	});
+	$('#scanProg').textContent = `完成 ${rows.length} 个网络 · ${((Date.now() - t0) / 1000).toFixed(1)} s`;
+}
+
+async function sweep(): Promise<void> {
+	if (S.sweeping) {
+		S.sweeping = false;
+		return;
+	}
+	S.sweeping = true;
+	$('#sweep').textContent = '■ 停止';
+	while (S.sweeping) {
+		for (let f = 0; f < FREQS.length && S.sweeping; f++) {
+			S.freqIdx = f;
+			$<HTMLInputElement>('#freq').value = String(f);
+			$('#freqLabel').textContent = FREQ_LABEL[f];
+			await analyze(true);
+			await new Promise((r) => setTimeout(r, 900));
+		}
+	}
+	$('#sweep').textContent = '▶ 扫频';
+}
+
+function bindControls(): void {
+	$<HTMLSelectElement>('#net').addEventListener('change', (e) => selectNet((e.target as HTMLSelectElement).value));
+	$<HTMLInputElement>('#follow').addEventListener('change', (e) => {
+		S.follow = (e.target as HTMLInputElement).checked;
+	});
+	$<HTMLInputElement>('#freq').addEventListener('input', (e) => {
+		S.freqIdx = Number((e.target as HTMLInputElement).value);
+		$('#freqLabel').textContent = FREQ_LABEL[S.freqIdx];
+		void analyze(true);
+	});
+	$<HTMLSelectElement>('#prec').addEventListener('change', (e) => {
+		S.precision = (e.target as HTMLSelectElement).value;
+		void analyze(true);
+	});
+	$('#sweep').addEventListener('click', () => void sweep());
+	$('#scan').addEventListener('click', () => void runScan());
+	$('#scanClose').addEventListener('click', () => $('#scanPanel').classList.add('hidden'));
+	$('#refresh').addEventListener('click', async () => {
+		await loadBoard();
+		await analyze();
+	});
+	$('#demo').addEventListener('click', async () => {
+		S.demo = !S.demo || !hasEda;
+		$('#demo').textContent = S.demo && hasEda ? '当前 PCB' : '示例板';
+		S.net = '';
+		await loadBoard();
+		await analyze();
+	});
+	if (!hasEda) $('#demo').classList.add('hidden');
+}
+
+/** 宿主事件：主进程把选中/图元变化事件经消息总线转发过来；同时轮询选中作为兜底 */
+function bindHost(): void {
+	if (!hasEda) return;
+	let changeTimer = 0;
+	let lastEvent = 0;
+	try {
+		eda.sys_MessageBus.subscribe('returnscope/select', (props: any) => {
+			lastEvent = Date.now();
+			const net = Array.isArray(props) ? props.find((p: any) => p?.net)?.net : undefined;
+			if (S.follow && !S.demo && net) selectNet(net);
+		});
+		eda.sys_MessageBus.subscribe('returnscope/change', () => {
+			if (S.demo) return;
+			clearTimeout(changeTimer);
+			changeTimer = window.setTimeout(async () => {
+				await loadBoard();
+				await analyze(true);
+			}, 1200);
+		});
+		eda.sys_MessageBus.subscribe('returnscope/scan', () => void runScan());
+	}
+	catch {
+		/* 旧版本无消息总线 */
+	}
+	setInterval(async () => {
+		if (!S.follow || S.demo || S.busy || Date.now() - lastEvent < 5000) return;
+		const s = await readSelection();
+		if (s.net) selectNet(s.net);
+	}, 1500);
+}
+
+async function main(): Promise<void> {
+	buildDom();
+	viewer = new Viewer($<HTMLCanvasElement>('#cv'));
+	viewer.onHover = onHover;
+	viewer.onIssueClick = (i) => void goIssue(i);
+	bindControls();
+	if (hasEda) {
+		try {
+			const mode = await eda.sys_Storage.getExtensionUserConfig('returnscope.mode');
+			if (mode === 'demo') S.demo = true;
+			await eda.sys_Storage.setExtensionUserConfig('returnscope.mode', '');
+			$('#demo').textContent = S.demo ? '当前 PCB' : '示例板';
+		}
+		catch {
+			/* ignore */
+		}
+	}
+	await loadBoard();
+	bindHost();
+	$<HTMLInputElement>('#freq').value = String(S.freqIdx);
+	$('#freqLabel').textContent = FREQ_LABEL[S.freqIdx];
+	await analyze();
+	if (params.has('plane') && S.analysis) {
+		S.plane = Math.min(Number(params.get('plane')), S.analysis.planes.length - 1);
+		viewer.setPlane(S.plane);
+		render(S.analysis);
+	}
+	if (S.net && hasEda && !S.demo) void highlightNet(S.net);
+	if (params.has('scan')) void runScan();
+	(window as unknown as { __rsReady: boolean }).__rsReady = true;
+}
+
+void main();

@@ -1,59 +1,28 @@
-[简体中文](#) | [English](./README.en.md) | [繁體中文](./README.zh-Hant.md) | [日本語](./README.ja.md) | [Русский](./README.ru.md)
+# 回流透视 ReturnScope
 
-# easyeda-api-sdk
+> 嘉立创EDA 专业版扩展 · PCB 回流电流实时仿真 · #嘉立创EDA AI生态热身赛
 
-嘉立创EDA & EasyEDA 专业版扩展 API 开发工具
+高速信号和开关电流的**回流路径**在编辑器里看不见，却决定了环路电感和辐射。
+回流透视在参考平面上求解准静态磁场（MQS）面电流分布，把回流电流画出来：
 
-<a href="https://github.com/easyeda/easyeda-api-sdk" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/stars/easyeda/easyeda-api-sdk" alt="GitHub Repo Stars" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://github.com/easyeda/easyeda-api-sdk/issues" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/issues/easyeda/easyeda-api-sdk" alt="GitHub Issues" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://github.com/easyeda/easyeda-api-sdk" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/repo-size/easyeda/easyeda-api-sdk" alt="GitHub Repo Size" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://choosealicense.com/licenses/apache-2.0/" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/license/easyeda/easyeda-api-sdk" alt="GitHub License" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://www.npmjs.com/package/@jlceda/pro-api-types" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/npm/v/%40jlceda%2Fpro-api-types?label=pro-api-types" alt="NPM Version" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>&nbsp;<a href="https://www.npmjs.com/package/@jlceda/pro-api-types" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/npm/d18m/%40jlceda%2Fpro-api-types" alt="NPM Downloads" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>
+- **看得见**：回流电流密度热力图 + 流线，频率滑块从 DC 拖到高频，回流从"铺满整板"收拢到"紧贴走线下方"
+- **算得清**：附加环路电感 ΔL、等效环路面积、回流绕行距离、差模辐射估算
+- **查得全**：跨分割 / 挖槽、换层缺回流过孔或去耦电容、贴平面边缘、无参考平面，全板扫描并排序
+- **跟得上**：跟随画布选中网络，改线后自动重算，问题点一键定位回画布
 
-> [!NOTE]
->
-> 详细开发文档请访问：[https://prodocs.lceda.cn/cn/api/guide/](https://prodocs.lceda.cn/cn/api/guide/)
+## 使用
 
-## 进入开发
+1. 打开一个 PCB 文档
+2. 顶部菜单 **回流透视 → 打开回流透视面板**
+3. 在画布上点选任意走线，面板即显示该网络的回流分布
+4. 没有合适的板子时，可用 **回流透视 → 回流实验室（示例板）** 体验
 
-本开发工具组包含了用于开发 [嘉立创EDA专业版](https://pro.lceda.cn/) 扩展包的所有环境和工具，并内置了 ESLint 的推荐规则。
+需要嘉立创EDA 专业版 ≥ 4.1.93（读取物理叠层的接口从该版本提供；更低版本会回退到预设层叠）。
 
-1. 克隆 [easyeda-api-sdk](https://github.com/easyeda/easyeda-api-sdk) 项目仓库到本地
+## 说明
 
-    Gitee:
+- 求解模型为准静态磁场近似，不含谐振等全波效应；GHz 以上结果表示局部回流趋势。
+- ΔL 的定义：相对"同端点 + 实心参考平面 + 换层过孔原位回流"的附加环路电感，只反映布局缺陷。
+- 源码与验证数据：见项目仓库。
 
-    ```shell
-    git clone --depth=1 https://gitee.com/jlceda/easyeda-api-sdk.git
-    ```
-
-    GitHub:
-
-    ```shell
-    git clone --depth=1 https://github.com/easyeda/easyeda-api-sdk.git
-    ```
-
-2. 初始化开发环境（安装依赖）
-
-    ```shell
-    npm install
-    ```
-
-3. 进行些许变更 ...
-
-    - 修改文件夹名称为你的项目名称
-    - 参考 [开发指南](https://prodocs.lceda.cn/cn/api/guide/how-to-start.html#ii-%E6%89%A9%E5%B1%95%E9%85%8D%E7%BD%AE%E6%96%87%E4%BB%B6) 修改 `extension.json` 中的 `name`、`displayName`、`description`、`publisher` 字段
-    - 结合 [扩展 API 参考文档](https://prodocs.lceda.cn/cn/api/reference/pro-api.html) 编写你的代码
-
-> [!NOTE]
->
-> 推荐使用 AI 编程工具，结合官方 SKILL 加快开发进度。详情请查阅：[easyeda-api-skill](https://github.com/easyeda/easyeda-api-skill)
-
-4. 编译扩展包
-
-    ```shell
-    npm run build
-    ```
-
-5. 在 嘉立创EDA专业版 中安装生成在 `./build/dist/` 下的扩展包
-
-## 开源许可
-
-<a href="https://choosealicense.com/licenses/apache-2.0/" style="vertical-align: inherit;" target="_blank"><img src="https://img.shields.io/github/license/easyeda/easyeda-api-sdk" alt="GitHub License" class="not-medium-zoom-image" style="display: inline; vertical-align: inherit;" /></a>
-
-本开发工具组使用 [Apache License 2.0](https://choosealicense.com/licenses/apache-2.0/) 开源许可协议，你仅可以将 **嘉立创EDA**、**EasyEDA** 商标信息用于依托于本工具组开发的扩展包的 **功能描述部分** 和 **开源发布的标题部分**。
+开源协议：Apache-2.0

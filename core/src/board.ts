@@ -86,6 +86,8 @@ export interface CopperArea {
 	regions: Region[];
 	/** pour 铺铜结果；fill 填充；plane 内电层区域（负片，铜 = 区域 − 反焊盘） */
 	kind: 'pour' | 'fill' | 'plane';
+	/** 轮廓描边线宽（mm）：铜皮实际向外多出半个线宽 */
+	strokeWidth?: number;
 }
 
 export interface Component {

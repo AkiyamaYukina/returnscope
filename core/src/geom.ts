@@ -86,8 +86,8 @@ export function roundRectRing(cx: number, cy: number, w: number, h: number, roun
 	return rotatePts(ring, cx, cy, rot);
 }
 
-/** 解析单个多边形源数组为点环（单位不变） */
-export function parsePolygonSource(src: ReadonlyArray<string | number>, o: DiscretizeOpts): Ring {
+/** 解析单个多边形源数组为点环（单位不变）。keepClose=true 时保留与起点重合的终点（用于判断折线是否闭合） */
+export function parsePolygonSource(src: ReadonlyArray<string | number>, o: DiscretizeOpts, keepClose = false): Ring {
 	const out: number[] = [];
 	let i = 0;
 	let mode = 'L';
@@ -155,7 +155,7 @@ export function parsePolygonSource(src: ReadonlyArray<string | number>, o: Discr
 		i += 2;
 	}
 	// 去掉与起点重合的终点
-	if (out.length >= 4 && out[0] === out[out.length - 2] && out[1] === out[out.length - 1]) out.length -= 2;
+	if (!keepClose && out.length >= 4 && out[0] === out[out.length - 2] && out[1] === out[out.length - 1]) out.length -= 2;
 	return out;
 }
 
@@ -258,4 +258,65 @@ export function dist2PointSeg(px: number, py: number, x1: number, y1: number, x2
 	const ex = x1 + t * dx - px;
 	const ey = y1 + t * dy - py;
 	return ex * ex + ey * ey;
+}
+
+export function ringArea(ring: Ring): number {
+	let a = 0;
+	const n = ring.length;
+	for (let i = 0, j = n - 2; i < n; j = i, i += 2) a += ring[j] * ring[i + 1] - ring[i] * ring[j + 1];
+	return a / 2;
+}
+
+/**
+ * 把若干折线（[x0,y0,x1,y1,...]，可能是板框上独立的线段/圆弧）按端点相接串成闭合环。
+ * 已闭合的折线（首尾重合）直接成环；串不成环的丢弃。
+ */
+export function chainToRings(polys: number[][], tol: number): Ring[] {
+	const rings: Ring[] = [];
+	const open: number[][] = [];
+	const close = (p: number[]): boolean => p.length >= 8 && Math.hypot(p[0] - p[p.length - 2], p[1] - p[p.length - 1]) <= tol;
+	for (const p of polys) {
+		if (p.length < 4) continue;
+		if (close(p)) rings.push(p.slice(0, p.length - 2));
+		else open.push(p);
+	}
+	const used = new Array<boolean>(open.length).fill(false);
+	for (let i = 0; i < open.length; i++) {
+		if (used[i]) continue;
+		used[i] = true;
+		const cur = open[i].slice();
+		for (let grew = true; grew && !close(cur);) {
+			grew = false;
+			const ex = cur[cur.length - 2];
+			const ey = cur[cur.length - 1];
+			for (let j = 0; j < open.length; j++) {
+				if (used[j]) continue;
+				const q = open[j];
+				if (Math.hypot(q[0] - ex, q[1] - ey) <= tol) {
+					for (let k = 2; k < q.length; k++) cur.push(q[k]);
+				}
+				else if (Math.hypot(q[q.length - 2] - ex, q[q.length - 1] - ey) <= tol) {
+					for (let k = q.length - 4; k >= 0; k -= 2) cur.push(q[k], q[k + 1]);
+				}
+				else continue;
+				used[j] = true;
+				grew = true;
+				break;
+			}
+		}
+		if (close(cur)) rings.push(cur.slice(0, cur.length - 2));
+	}
+	return rings.filter((r) => r.length >= 6);
+}
+
+/** 按包含关系把环分组为区域：不被任何环包含的为外框，被外框直接包含的为孔（板内开槽） */
+export function ringsToRegions(rings: Ring[]): Region[] {
+	const sorted = [...rings].sort((a, b) => Math.abs(ringArea(b)) - Math.abs(ringArea(a)));
+	const regions: Region[] = [];
+	for (const r of sorted) {
+		const host = regions.find((reg) => pointInRing(reg.outer, r[0], r[1]) && !reg.holes.some((h) => pointInRing(h, r[0], r[1])));
+		if (host) host.holes.push(r);
+		else regions.push({ outer: r, holes: [] });
+	}
+	return regions;
 }

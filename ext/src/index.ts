@@ -1,29 +1,62 @@
 /**
- * 入口文件 / Entry File
- *
- * 本文件为默认扩展入口文件，如果你想要配置其它文件作为入口文件，
- * 请修改 `extension.json` 中的 `entry` 字段。
- * This is the default extension entry file. If you want to use another file as the entry,
- * please modify the `entry` field in `extension.json`.
- *
- * 请在此处使用 `export`  导出所有你希望在 `headerMenus` 中引用的方法，
- * 方法通过方法名与 `headerMenus` 关联。
- * Please use `export` here to export all methods you want to reference in `headerMenus`.
- * Methods are associated with `headerMenus` by their method names.
- *
- * 如需了解更多开发细节，请阅读：
- * https://prodocs.lceda.cn/cn/api/guide/
- * For more development details, please visit:
- * https://prodocs.easyeda.com/en/api/guide/
+ * 回流透视 ReturnScope —— 插件主进程
+ *  - 顶部菜单：打开面板 / 全板扫描 / 回流实验室示例板 / 关于
+ *  - 把 PCB 选中与图元变化事件经消息总线转发给面板（事件接口仅主进程可用）
  */
 import extensionConfig from '../extension.json' with { type: 'json' };
 
+const PANEL_ID = 'returnscope-panel';
+
+function registerHostEvents(): void {
+	try {
+		if (!eda.pcb_Event.isEventListenerAlreadyExist('returnscope-select')) {
+			eda.pcb_Event.addMouseEventListener('returnscope-select', EPCB_MouseEventType.SELECTED, (_type, props) => {
+				eda.sys_MessageBus.publish('returnscope/select', props);
+			});
+		}
+		if (!eda.pcb_Event.isEventListenerAlreadyExist('returnscope-change')) {
+			eda.pcb_Event.addPrimitiveEventListener('returnscope-change', 'all', (type, props) => {
+				eda.sys_MessageBus.publish('returnscope/change', { type, props });
+			});
+		}
+	}
+	catch {
+		// 旧版本没有事件接口：面板会轮询选中状态兜底
+	}
+}
+
 // eslint-disable-next-line unused-imports/no-unused-vars
-export function activate(status?: 'onStartupFinished', arg?: string): void {}
+export function activate(status?: 'onStartupFinished', arg?: string): void {
+	registerHostEvents();
+}
+
+async function open(mode: '' | 'demo' | 'scan'): Promise<void> {
+	registerHostEvents();
+	await eda.sys_Storage.setExtensionUserConfig('returnscope.mode', mode === 'demo' ? 'demo' : '');
+	await eda.sys_IFrame.openIFrame('/iframe/index.html', 1180, 760, PANEL_ID, {
+		title: '回流透视 ReturnScope',
+		maximizeButton: true,
+		minimizeButton: true,
+		grayscaleMask: false,
+	});
+	if (mode === 'scan') setTimeout(() => eda.sys_MessageBus.publish('returnscope/scan', {}), 2500);
+}
+
+export async function openPanel(): Promise<void> {
+	await open('');
+}
+
+export async function scanBoard(): Promise<void> {
+	await open('scan');
+}
+
+export async function openDemo(): Promise<void> {
+	await open('demo');
+}
 
 export function about(): void {
 	eda.sys_Dialog.showInformationMessage(
-		eda.sys_I18n.text('EasyEDA extension SDK v', undefined, undefined, extensionConfig.version),
-		eda.sys_I18n.text('About'),
+		`回流透视 ReturnScope v${extensionConfig.version}\n\n在参考平面上求解准静态磁场面电流，实时可视化 PCB 回流路径（DC → 高频），量化跨分割、换层缺回流过孔带来的附加电感与辐射。\n\n#嘉立创EDA AI生态热身赛`,
+		'关于回流透视',
 	);
 }

@@ -9,7 +9,7 @@
 		"node": ">=22.18.0"
 	},
 	"scripts": {
-		"test": "node --test --test-reporter=spec \"core/test/**/*.test.ts\"",
+		"test": "node --test --test-reporter=spec \"core/test/**/*.test.ts\" \"ext/test/**/*.test.ts\"",
 		"typecheck": "tsc -p tsconfig.json",
 		"proto": "node proto/mqs_proto.mjs"
 	},
