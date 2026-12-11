@@ -57,6 +57,9 @@ export interface Issue {
 	lengthMm?: number;
 	distanceMm?: number;
 	trackId?: string;
+	/** 换层类问题：需要在其间转移回流的参考平面（图层 ID）及其网络 */
+	planes?: number[];
+	nets?: string[];
 }
 
 export interface PlaneView {
@@ -515,12 +518,12 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			const nets = [...new Set(planes.map(planeNetOf))];
 			const what = nets.length > 1 ? `${nets.join('↔')} 去耦电容` : `${nets[0]} 回流过孔`;
 			if (!tl.locs.length) {
-				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
+				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, planes, nets, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
 				for (const [pl, v] of nz) sourcesMm.get(pl)!.push({ x: px, y: py, current: v, kind: 'transfer' });
 				continue;
 			}
-			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
-			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个` });
+			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
+			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个` });
 			for (const [pl, v] of nz) {
 				for (const l of tl.locs) {
 					const [lx, ly] = l.perNet?.[planeNetOf(pl)] ?? [l.x, l.y];
