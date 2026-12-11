@@ -11,7 +11,7 @@ import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
 import { FREQS, FREQ_LABEL, KIND_LABEL } from '../shared/viz.ts';
-import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, verdict, type VerdictLevel } from '../shared/explain.ts';
+import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -274,10 +274,8 @@ function selectNet(net: string): void {
 
 /** 扫描表里的一列结论（与控制条的判定规则一致） */
 function scanVerdict(r: ScanRow): string {
-	const dl = r.deltaLnH;
-	const level: VerdictLevel = !r.ok ? 'na' : r.high || (dl !== undefined && dl >= 1.5) ? 'bad' : r.medium || (dl !== undefined && dl >= 0.5) ? 'warn' : dl !== undefined && dl >= 0.2 ? 'ok' : 'good';
-	const label = { good: '优秀', ok: '良好', warn: '一般', bad: '较差', na: '—' }[level];
-	return `<span class="pill" style="background:${VERDICT_COLOR[level]}">${label}</span>`;
+	const level: VerdictLevel = levelFrom(r);  // r 含 net：低速信号/电源最高判一般
+	return `<span class="pill" style="background:${VERDICT_COLOR[level]}">${VERDICT_LABEL[level]}</span>`;
 }
 
 async function runScan(): Promise<void> {

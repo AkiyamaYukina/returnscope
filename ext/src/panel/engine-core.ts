@@ -3,7 +3,7 @@
  *  setBoard → 缓存板模型并返回网络列表；analyze → 单网络分析；scan → 全板扫描（带进度）；
  *  optimize → 修复建议（补电容/缝合过孔并复算 ΔL），附带修复后的分析结果供预览
  */
-import { analyzeNet, listSignalNets, type AnalyzeOptions, type NetAnalysis } from '../../../core/src/analyze.ts';
+import { analyzeNet, listSignalNets, type AnalyzeOptions, type IssueKind, type NetAnalysis } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import { optimizeNet, type Fix, type OptimizeOptions, type OptimizeResult } from '../../../core/src/optimize.ts';
 
@@ -28,6 +28,8 @@ export interface ScanRow {
 	medium: number;
 	low: number;
 	top?: string;
+	/** 问题位置（全板体检时标在画布上） */
+	spots?: Array<{ kind: IssueKind; severity: 'high' | 'medium' | 'low'; x: number; y: number }>;
 	ms: number;
 }
 
@@ -97,6 +99,7 @@ export async function handle(m: Request, post: (r: Reply, transfer?: ArrayBuffer
 						medium: r.issues.filter((i) => i.severity === 'medium').length,
 						low: r.issues.filter((i) => i.severity === 'low').length,
 						top: r.issues[0]?.message ?? r.warnings[0],
+						spots: r.issues.map((i) => ({ kind: i.kind, severity: i.severity, x: i.x, y: i.y })),
 						ms: Date.now() - t0,
 					};
 				}

@@ -8,9 +8,9 @@
  * 计算范围的左上角标明"哪层铜、什么频率"，每个问题点旁有一句话说明，建议补的元件旁写明补什么，
  * 左下角常驻图例。
  */
-import type { NetAnalysis } from '../../../core/src/analyze.ts';
+import type { IssueKind, NetAnalysis } from '../../../core/src/analyze.ts';
 import { heatBitmap, buildStreamlines, osdColor, SEV_COLOR, type Streamline } from '../shared/viz.ts';
-import { ISSUE_TEXT, LEGEND } from '../shared/explain.ts';
+import { ISSUE_TEXT, LEGEND, signalClass } from '../shared/explain.ts';
 import { sameXf, type PcbView, type ViewXf } from './view.ts';
 import type { Fix } from '../../../core/src/optimize.ts';
 
@@ -25,6 +25,15 @@ export interface OverlayStats {
 const DASH = [6, 10];
 const DASH_SPEED = 0.03;
 const FONT = '"Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif';
+
+/** 全板体检发现的问题点 */
+export interface Spot {
+	net: string;
+	kind: IssueKind;
+	severity: 'high' | 'medium' | 'low';
+	x: number;
+	y: number;
+}
 
 export interface OverlayLabels {
 	/** 计算范围左上角的说明，例如"L2 GND 上的回流 · 高频极限" */
@@ -57,6 +66,8 @@ export class Overlay {
 	private draws: number[] = [];
 	private fixes: Fix[] = [];
 	private labels: OverlayLabels = { caption: '', preview: false, legend: true };
+	private spots: Spot[] = [];
+	private spotNet = '';
 
 	constructor(view: PcbView) {
 		this.view = view;
@@ -114,6 +125,13 @@ export class Overlay {
 	}
 
 	invalidate(): void {
+		this.dirty = true;
+	}
+
+	/** 全板体检的问题点；current 网络自己的问题由详细视图画，这里跳过 */
+	setSpots(spots: Spot[] | null, current: string): void {
+		this.spots = spots ?? [];
+		this.spotNet = current;
 		this.dirty = true;
 	}
 
@@ -189,14 +207,17 @@ export class Overlay {
 		ctx.clearRect(0, 0, el.width, el.height);
 		ctx.globalAlpha = 1;
 		const a = this.a;
-		if (a && a.grid.nx) this.paint(a, xf, t);
+		let drew = false;
+		if (this.spots.length) drew = this.paintSpots(xf, el.width / this.dpr, el.height / this.dpr);
+		if (a && a.grid.nx) drew = this.paint(a, xf, t) || drew;
+		if (drew && this.labels.legend) this.paintLegend(el.height / this.dpr);
 		const now = performance.now();
 		this.draws.push(now);
 		while (this.draws.length && now - this.draws[0] > 2000) this.draws.shift();
 		this.stats = { ms: now - t0, fps: this.draws.length / 2 };
 	}
 
-	private paint(a: NetAnalysis, xf: ViewXf, t: number): void {
+	private paint(a: NetAnalysis, xf: ViewXf, t: number): boolean {
 		const { ctx, el, dpr } = this;
 		const g = a.grid;
 		const w = (g.nx - 1) * g.d;
@@ -207,7 +228,7 @@ export class Overlay {
 		const cw = el.width / dpr;
 		const ch = el.height / dpr;
 		// 分析区域完全在视野外：不画
-		if (Math.max(qx0, qx1) < 0 || Math.min(qx0, qx1) > cw || Math.max(qy0, qy1) < 0 || Math.min(qy0, qy1) > ch) return;
+		if (Math.max(qx0, qx1) < 0 || Math.min(qx0, qx1) > cw || Math.max(qy0, qy1) < 0 || Math.min(qy0, qy1) > ch) return false;
 		const pxPerMm = Math.abs(xf.ax);
 
 		ctx.globalAlpha = this.opacity;
@@ -292,6 +313,14 @@ export class Overlay {
 		}
 		ctx.globalAlpha = 1;
 		const placed: Array<[number, number, number, number]> = [];
+		// 计算范围左上角的说明先占住位置，问题说明避开它
+		const cap = this.labels.preview ? `预览：补上建议的元件之后 · ${this.labels.caption}` : this.labels.caption;
+		const capX = Math.max(4, Math.min(regionLeft, cw - 8));
+		const capY = Math.max(22, regionTop) - 21;
+		if (cap) {
+			ctx.font = `11.5px ${FONT}`;
+			placed.push([capX, capY, Math.ceil(ctx.measureText(cap).width) + 14, 21]);
+		}
 		// 问题点：编号圆点（与控制条列表一致）+ 一句话说明
 		a.issues.forEach((iss, i) => {
 			if (iss.severity === 'low') return;
@@ -314,13 +343,66 @@ export class Overlay {
 		});
 		if (this.fixes.length) this.paintFixes(S, pxPerMm, placed, cw, ch);
 		// 计算范围左上角：哪层铜、什么频率（预览修复后时醒目提示）
-		const cap = this.labels.preview ? `预览：补上建议的元件之后 · ${this.labels.caption}` : this.labels.caption;
-		if (cap) {
-			const x = Math.max(4, Math.min(regionLeft, cw - 8));
-			const y = Math.max(22, regionTop);
-			this.tag(x, y - 21, cap, this.labels.preview ? '#39ff88' : 'rgba(255,255,255,0.25)', this.labels.preview ? '#cfffe0' : '#cfd8e3', 11.5);
+		if (cap) this.tag(capX, capY, cap, this.labels.preview ? '#39ff88' : 'rgba(255,255,255,0.25)', this.labels.preview ? '#cfffe0' : '#cfd8e3', 11.5);
+		return true;
+	}
+
+	/** 全板问题点：带白边的小圆点；低速信号和电源走线的点画小、画淡；放大后写网络名（互相避让，放不下就不写） */
+	private paintSpots(xf: ViewXf, cw: number, ch: number): boolean {
+		const { ctx, dpr } = this;
+		ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		ctx.globalAlpha = 1;
+		ctx.setLineDash([]);
+		const pxPerMm = Math.abs(xf.ax);
+		const sev = { high: 2, medium: 1, low: 0 } as const;
+		const minor = (net: string): boolean => {
+			const c = signalClass(net);
+			return c === 'slow' || c === 'power';
+		};
+		const vis = this.spots
+			.filter((s) => s.severity !== 'low' && s.net !== this.spotNet)
+			.map((s) => ({ s, minor: minor(s.net), px: xf.ax * s.x + xf.bx, py: xf.ay * s.y + xf.by }))
+			.filter(({ px, py }) => px > -10 && py > -10 && px < cw + 10 && py < ch + 10)
+			// 先画次要的，重要的压在上面
+			.sort((p, q) => Number(q.minor) - Number(p.minor) || sev[p.s.severity] - sev[q.s.severity]);
+		for (const { s, minor: m, px, py } of vis) {
+			ctx.globalAlpha = m ? 0.55 : 1;
+			ctx.beginPath();
+			ctx.arc(px, py, m ? 3.8 : 5.5, 0, Math.PI * 2);
+			ctx.fillStyle = SEV_COLOR[s.severity];
+			ctx.fill();
+			ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+			ctx.lineWidth = m ? 1 : 1.5;
+			ctx.stroke();
 		}
-		if (this.labels.legend) this.paintLegend(ch);
+		ctx.globalAlpha = 1;
+		if (pxPerMm >= 8) {
+			const placed: Array<[number, number, number, number]> = [];
+			const named = new Set<string>();
+			ctx.font = `11px ${FONT}`;
+			ctx.textAlign = 'left';
+			ctx.textBaseline = 'middle';
+			// 重要的先占位置：严重 > 注意，高速/其他 > 低速/电源
+			for (const { s, minor: m, px, py } of [...vis].reverse()) {
+				if (m && pxPerMm < 16) continue;
+				const key = `${s.net}@${Math.round(px / 60)},${Math.round(py / 30)}`;
+				if (named.has(key)) continue;
+				const w = Math.ceil(ctx.measureText(s.net).width) + 8;
+				const r: [number, number, number, number] = [px + 8, py - 8, w, 16];
+				if (placed.some(([X, Y, W, H]) => r[0] < X + W + 2 && r[0] + r[2] + 2 > X && r[1] < Y + H + 1 && r[1] + r[3] + 1 > Y)) continue;
+				placed.push(r);
+				named.add(key);
+				ctx.globalAlpha = m ? 0.7 : 1;
+				ctx.fillStyle = 'rgba(13,17,23,0.8)';
+				ctx.beginPath();
+				ctx.roundRect(r[0], r[1], r[2], r[3], 4);
+				ctx.fill();
+				ctx.fillStyle = '#e6edf3';
+				ctx.fillText(s.net, r[0] + 4, py + 0.5);
+			}
+			ctx.globalAlpha = 1;
+		}
+		return vis.length > 0;
 	}
 
 	/** 圆角文字标签，返回宽高 */
@@ -372,7 +454,7 @@ export class Overlay {
 	/** 左下角常驻图例：说明颜色、线条、圆圈各代表什么 */
 	private paintLegend(ch: number): void {
 		const { ctx } = this;
-		const items = LEGEND.filter((it) => it.key !== 'fix' || this.fixes.length);
+		const items = LEGEND.filter((it) => (it.key !== 'fix' || this.fixes.length) && (it.key !== 'spot' || this.spots.length));
 		const pad = 9;
 		const lh = 19;
 		const w = 226;
@@ -434,9 +516,18 @@ export class Overlay {
 				default: {
 					ctx.beginPath();
 					ctx.arc(ix + 14, cy, 6, 0, Math.PI * 2);
-					if (it.key === 'issue') {
+					if (it.key === 'issue' || it.key === 'spot') {
+						if (it.key === 'spot') {
+							ctx.beginPath();
+							ctx.arc(ix + 14, cy, 5, 0, Math.PI * 2);
+						}
 						ctx.fillStyle = SEV_COLOR.high;
 						ctx.fill();
+						if (it.key === 'spot') {
+							ctx.strokeStyle = '#fff';
+							ctx.lineWidth = 1.5;
+							ctx.stroke();
+						}
 					}
 					else {
 						ctx.strokeStyle = it.key === 'term' ? '#70f0ff' : it.key === 'xfer' ? '#2ed573' : '#39ff88';

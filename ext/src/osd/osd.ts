@@ -56,7 +56,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false } };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false }, scan: { busy: false, done: 0, total: 0, current: '', rows: null, show: true, stale: false } };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -80,6 +80,13 @@ export class Osd {
 				this.render();
 			},
 			onFix: () => void this.suggestFixes(),
+			onScan: () => void this.checkBoard(),
+			onScanPick: (net) => void this.pickNet(net),
+			onSpots: (on) => {
+				this.state.scan.show = on;
+				this.pushSpots();
+				this.render();
+			},
 			onFixPreview: (on) => {
 				this.state.fix.preview = on;
 				this.render();
@@ -184,6 +191,7 @@ export class Osd {
 		this.overlay.set(this.shown(), this.state.plane);
 		this.overlay.setFixes(this.state.fix.report?.fixes ?? null);
 		this.overlay.setLabels(this.overlayLabels());
+		this.pushSpots();
 		return true;
 	}
 
@@ -293,6 +301,8 @@ export class Osd {
 			this.cache.clear();
 			this.nets = await this.engine.setBoard(r.board);
 			this.clearFix();
+			// 板子改了：体检结果保留（问题点位置基本不变），提示可能过时
+			if (this.state.scan.rows && !this.state.scan.busy) this.state.scan.stale = true;
 			this.planeNets = new Set(r.board.areas.map((a) => a.net));
 			if (r.warnings.length) this.state.message = `⚠ ${r.warnings.join('；')}`;
 		}
@@ -314,6 +324,7 @@ export class Osd {
 		}
 		this.state.net = net;
 		this.state.message = '';
+		this.pushSpots();
 		return this.analyze();
 	}
 
@@ -369,6 +380,64 @@ export class Osd {
 		else this.state.message = '';
 		this.render();
 		await this.draw();
+	}
+
+	/** 全板体检：在后台逐网络计算（约几十秒），问题点标到画布上，控制条列出最差的网络 */
+	async checkBoard(): Promise<void> {
+		if (!this.engine || this.state.scan.busy) return;
+		if (!this.board) await this.reload(false);
+		if (!this.board) return;
+		const version = this.version;
+		this.state.scan = { busy: true, done: 0, total: this.nets.length, current: '', rows: [], show: this.state.scan.show, stale: false };
+		this.hud?.toggle('board', true);
+		this.render();
+		let last = 0;
+		try {
+			const rows = await this.engine.scan({ freq: Infinity, maxNodes: 80 }, (done, total, net, row) => {
+				if (version !== this.version || !this.enabled) return;
+				const sc = this.state.scan;
+				sc.done = done;
+				sc.total = total;
+				sc.current = net;
+				if (row) sc.rows!.push(row);
+				const now = performance.now();
+				if (now - last > 300) {
+					last = now;
+					this.pushSpots();
+					this.render();
+				}
+			});
+			if (version === this.version) this.state.scan.rows = rows;
+		}
+		catch (e) {
+			this.state.message = `全板体检失败：${(e as Error).message}`;
+		}
+		finally {
+			this.state.scan.busy = false;
+		}
+		this.pushSpots();
+		this.render();
+	}
+
+	/** 把体检发现的问题点交给叠加层（当前网络自己的问题由详细视图画） */
+	private pushSpots(): void {
+		const sc = this.state.scan;
+		const spots = sc.show && sc.rows ? sc.rows.flatMap((r) => (r.spots ?? []).map((x) => ({ ...x, net: r.net }))) : null;
+		this.overlay?.setSpots(spots, this.state.net);
+	}
+
+	/** 从体检列表里点一条网络：先把视图移到它最严重的问题处，再显示它的回流 */
+	private async pickNet(net: string): Promise<void> {
+		const row = this.state.scan.rows?.find((r) => r.net === net);
+		const rank = { high: 0, medium: 1, low: 2 } as const;
+		const spot = row?.spots?.slice().sort((p, q) => rank[p.severity] - rank[q.severity])[0];
+		if (spot) {
+			try {
+				await locate(spot.x, spot.y, 8);
+			}
+			catch { /* 定位失败不影响切换网络 */ }
+		}
+		await this.selectNet(net);
 	}
 
 	private clearFix(): void {

@@ -4,9 +4,9 @@
  * 回流图形见 overlay.ts / image.ts / native.ts，说明文字见 shared/explain.ts。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
-import type { FixReport } from '../panel/engine-core.ts';
+import type { FixReport, ScanRow } from '../panel/engine-core.ts';
 import { FREQ_LABEL, SEV_COLOR, osdColor } from '../shared/viz.ts';
-import { ISSUE_TEXT, METRIC_HELP, verdict } from '../shared/explain.ts';
+import { CLASS_TAG, ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, levelFrom, signalClass, verdict, type SignalClass, type VerdictLevel } from '../shared/explain.ts';
 
 /** overlay：画布正上方的叠加层（默认）；color：文档层彩色热力图图片；bands：装配层单色等值区域 */
 export type OsdMode = 'overlay' | 'color' | 'bands';
@@ -29,6 +29,8 @@ export interface HudState {
 	drawInfo: string;
 	/** 修复建议：当前网络有换层类问题时可用 */
 	fix: { available: boolean; busy: boolean; report: FixReport | null; preview: boolean };
+	/** 全板体检 */
+	scan: { busy: boolean; done: number; total: number; current: string; rows: ScanRow[] | null; show: boolean; stale: boolean };
 }
 
 export interface HudCallbacks {
@@ -39,6 +41,9 @@ export interface HudCallbacks {
 	onLegend: (on: boolean) => void;
 	onFix: () => void;
 	onFixPreview: (on: boolean) => void;
+	onScan: () => void;
+	onScanPick: (net: string) => void;
+	onSpots: (on: boolean) => void;
 	onPlane: (idx: number) => void;
 	onIssue: (issue: Issue) => void;
 	onRefresh: () => void;
@@ -142,6 +147,24 @@ const CSS = `
 #returnscope-hud .rs-kinds{margin:2px 0 0;padding-left:16px}
 #returnscope-hud .rs-kinds li{margin-bottom:3px}
 #returnscope-hud .rs-kinds b{color:#e6edf3}
+#returnscope-hud .rs-ico.rs-txt{width:auto!important;min-width:0!important;padding:0 8px;font-size:12px;font-weight:600;color:#cfeaff;border-color:#2b4a63;background:#132233}
+#returnscope-hud .rs-ico.rs-txt:hover{background:#18324a}
+#returnscope-hud .rs-board p{margin:0 0 8px;color:#a9b5c2;font-size:12px}
+#returnscope-hud .rs-go{border-color:#2b6a99;background:#16324a;color:#cfeaff;padding:3px 12px}
+#returnscope-hud .rs-prog{height:6px;border-radius:3px;background:#1f2933;overflow:hidden;margin:4px 0 6px}
+#returnscope-hud .rs-prog i{display:block;height:100%;background:linear-gradient(90deg,#4cc2ff,#2ecc71);transition:width .2s}
+#returnscope-hud .rs-chips{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 8px;align-items:center}
+#returnscope-hud .rs-chip{font-size:11.5px;font-weight:700;color:#0b0f14;border-radius:999px;padding:0 8px}
+#returnscope-hud .rs-nets{max-height:228px;overflow:auto;margin:0 -12px;border-top:1px solid #1d252f}
+#returnscope-hud .rs-netrow{display:flex;align-items:center;gap:8px;padding:5px 12px;cursor:pointer;border-bottom:1px solid #1a222b}
+#returnscope-hud .rs-netrow:hover{background:#18212b}
+#returnscope-hud .rs-netrow.rs-cur{background:#14283a}
+#returnscope-hud .rs-netname{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#e6edf3;min-width:0;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#returnscope-hud .rs-netwhy{color:#8b98a5;font-size:11.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#returnscope-hud .rs-netdl{color:#6e7b88;font-size:11px;white-space:nowrap}
+#returnscope-hud .rs-cls{flex:none;font-size:10.5px;border-radius:4px;padding:0 4px;border:1px solid #3a4654;color:#9fb0c2;cursor:help}
+#returnscope-hud .rs-cls.fast{border-color:#2b6a99;color:#8fd3ff}
+#returnscope-hud .rs-boardfoot{display:flex;align-items:center;gap:8px;margin-top:8px}
 #returnscope-hud .rs-spin{width:12px;height:12px;border:2px solid #4cc2ff;border-top-color:transparent;border-radius:50%;animation:rs-spin .8s linear infinite;display:inline-block;flex:none}
 @keyframes rs-spin{to{transform:rotate(360deg)}}
 `;
@@ -174,7 +197,8 @@ export class Hud {
 	private lastKey = '';
 	private state: HudState | null = null;
 	private placed = false;
-	private panel: 'none' | 'settings' | 'help' = 'none';
+	private panel: 'none' | 'settings' | 'help' | 'board' = 'none';
+	private boardKey = '';
 
 	constructor(cb: HudCallbacks) {
 		this.cb = cb;
@@ -185,12 +209,13 @@ export class Hud {
 		this.el.id = 'returnscope-hud';
 		this.el.innerHTML = `
 <div class="rs-head"><span class="rs-logo"></span><span class="rs-brand">回流透视</span><span class="rs-net rs-empty" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
-	<button class="rs-ico" data-k="help" title="怎么看这张图">?</button><button class="rs-ico" data-k="gear" title="显示设置">⚙</button><button class="rs-ico" data-k="panel" title="打开详细面板：大图、层叠截面、扫频">⤢</button><button class="rs-ico" data-k="close" title="关闭回流透视">✕</button></div>
-<div class="rs-verdict"><span class="rs-pill" data-k="pill">—</span><span class="rs-sum" data-k="sum"></span><span class="rs-grow"></span><span class="rs-prev" data-k="prevTag" title="正在预览补上建议元件之后的结果" hidden>预览修复后</span></div>
+	<button class="rs-ico rs-txt" data-k="board" title="全板体检：把整块板的网络都算一遍，问题点标在画布上，最差的排在前面">体检</button><button class="rs-ico" data-k="help" title="怎么看这张图">?</button><button class="rs-ico" data-k="gear" title="显示设置">⚙</button><button class="rs-ico" data-k="panel" title="打开详细面板：大图、层叠截面、扫频">⤢</button><button class="rs-ico" data-k="close" title="关闭回流透视">✕</button></div>
+<div class="rs-verdict"><span class="rs-pill" data-k="pill">—</span><span class="rs-cls" data-k="cls" hidden></span><span class="rs-sum" data-k="sum"></span><span class="rs-grow"></span><span class="rs-prev" data-k="prevTag" title="正在预览补上建议元件之后的结果" hidden>预览修复后</span></div>
 <div class="rs-metrics" data-k="metrics"></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues"></div>
 <div class="rs-fix" data-k="fixRow" hidden><button data-k="fix" title="在换层过孔附近找满足间距的位置，补去耦电容或地过孔，并重新计算效果">✦ 自动找修复位置</button><span class="rs-fixinfo" data-k="fixInfo"></span><button class="rs-tgl" data-k="fixPreview" title="画布和上面的结论切换成“补上之后”的样子"><span class="rs-sw"></span>预览</button></div>
+<div class="rs-panel rs-board" data-k="boardBox" hidden></div>
 <div class="rs-panel" data-k="settings" hidden>
 	<div class="rs-field"><span>显示方式</span><span class="rs-seg"><button data-k="modeOverlay" title="叠加在画布上方，随视图同步；不改工程、不切图层，可以边看边布线">叠加</button><button data-k="modeColor" title="做成一张图片放在文档层；查看期间当前层切到文档层">彩色图</button><button data-k="modeBands" title="顶层装配层上的单色等值区域">等值区</button></span></div>
 	<div class="rs-field"><span>查看哪层铜<span class="rs-hint" title="${esc(METRIC_HELP.plane)}">ⓘ</span></span><select data-k="plane"></select></div>
@@ -241,6 +266,7 @@ export class Hud {
 		q('close').addEventListener('click', () => cb.onClose());
 		q('gear').addEventListener('click', () => this.toggle('settings'));
 		q('help').addEventListener('click', () => this.toggle('help'));
+		q('board').addEventListener('click', () => this.toggle('board'));
 		this.bindDrag(this.el.querySelector('.rs-head') as HTMLElement);
 	}
 
@@ -258,14 +284,17 @@ export class Hud {
 		this.style.remove();
 	}
 
-	/** 设置与帮助两个面板互斥展开 */
-	private toggle(p: 'settings' | 'help'): void {
-		this.panel = this.panel === p ? 'none' : p;
+	/** 体检、设置、帮助三个面板互斥展开 */
+	toggle(p: 'settings' | 'help' | 'board', force?: boolean): void {
+		this.panel = force === true ? p : force === false ? 'none' : this.panel === p ? 'none' : p;
 		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
 		q('settings').hidden = this.panel !== 'settings';
 		q('helpBox').hidden = this.panel !== 'help';
+		q('boardBox').hidden = this.panel !== 'board';
 		q('gear').classList.toggle('rs-on', this.panel === 'settings');
 		q('help').classList.toggle('rs-on', this.panel === 'help');
+		q('board').classList.toggle('rs-on', this.panel === 'board');
+		if (this.panel === 'board' && this.state) this.renderBoard(this.state);
 	}
 
 	/** 以视口坐标定位（父容器可能是 fixed 的包含块，先归零再用实测偏移修正） */
@@ -327,6 +356,51 @@ export class Hud {
 		q('msg').textContent = s.message;
 		q('msg').hidden = !s.message;
 		this.renderFix(s);
+		if (this.panel === 'board') this.renderBoard(s);
+	}
+
+	/** 全板体检：开始按钮 / 进度 / 汇总 + 最差网络列表（点一行看那条网络） */
+	private renderBoard(s: HudState): void {
+		const box = this.el.querySelector('[data-k="boardBox"]') as HTMLElement;
+		const sc = s.scan;
+		const rows = sc.rows ?? [];
+		const key = `${sc.busy}|${sc.done}|${rows.length}|${sc.show}|${sc.stale}|${s.net}`;
+		if (key === this.boardKey) return;
+		this.boardKey = key;
+		const lv = (r: ScanRow): VerdictLevel => levelFrom(r);
+		const rank: Record<VerdictLevel, number> = { bad: 0, warn: 1, ok: 2, good: 3, na: 4 };
+		const crank: Record<SignalClass, number> = { fast: 0, other: 1, slow: 2, power: 3 };
+		let html = '';
+		if (!sc.rows && !sc.busy) {
+			html = `<p>把整块板的每条信号网络都算一遍：问题点会标在画布上，最差的网络排在最前面，点一下就能看那条网络的回流。</p>
+<button class="rs-go" data-a="scan">开始体检</button><span class="rs-dim" style="margin-left:8px">约需几十秒，期间可以继续操作</span>`;
+		}
+		else {
+			if (sc.busy) {
+				const pct = sc.total ? Math.round((sc.done / sc.total) * 100) : 0;
+				html += `<div class="rs-dim">正在检查 ${sc.done}/${sc.total} · ${esc(sc.current)}</div><div class="rs-prog"><i style="width:${pct}%"></i></div>`;
+			}
+			const count: Record<VerdictLevel, number> = { bad: 0, warn: 0, ok: 0, good: 0, na: 0 };
+			for (const r of rows) count[lv(r)]++;
+			const spots = rows.reduce((n, r) => n + (r.spots ?? []).filter((x) => x.severity !== 'low').length, 0);
+			html += `<div class="rs-chips">${(['bad', 'warn', 'ok', 'good'] as VerdictLevel[]).map((l) => `<span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]} ${count[l]}</span>`).join('')}<span class="rs-dim">共 ${rows.length} 条网络 · 问题点 ${spots} 处</span></div>`;
+			if (sc.stale) html += `<p style="color:#f5a524">板子改过了，结果可能已过时，可以重新体检。</p>`;
+			const sorted = [...rows].sort((p, q) => rank[lv(p)] - rank[lv(q)] || crank[signalClass(p.net)] - crank[signalClass(q.net)] || (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
+			const capped = rows.filter((r) => r.high && ['slow', 'power'].includes(signalClass(r.net))).length;
+			if (capped) html += `<p class="rs-dim" style="margin:-2px 0 8px">另有 ${capped} 条低速信号或电源走线也有回流问题，影响较小，已判为"一般"并排在后面。</p>`;
+			html += `<div class="rs-nets">${sorted.map((r) => {
+				const l = lv(r);
+				const worst = (r.spots ?? []).slice().sort((p, q) => (p.severity === 'high' ? 0 : p.severity === 'medium' ? 1 : 2) - (q.severity === 'high' ? 0 : q.severity === 'medium' ? 1 : 2))[0];
+				const why = l === 'good' || l === 'ok' ? '回流基本跟着走线' : worst ? ISSUE_TEXT[worst.kind]?.short ?? '' : r.ok ? '回流绕行偏多' : '无法分析';
+				const tag = CLASS_TAG[signalClass(r.net)];
+				return `<div class="rs-netrow${r.net === s.net ? ' rs-cur' : ''}" data-net="${esc(r.net)}" title="${esc(r.top ?? '')}"><span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]}</span><span class="rs-netname">${esc(r.net)}</span>${tag ? `<span class="rs-cls ${signalClass(r.net)}" title="${esc(tag.tip)}">${tag.text}</span>` : ''}<span class="rs-netwhy">${esc(why)}</span><span class="rs-netdl">${r.deltaLnH === undefined ? '' : `ΔL ${r.deltaLnH.toFixed(1)}`}</span></div>`;
+			}).join('')}</div>`;
+			html += `<div class="rs-boardfoot"><button class="rs-tgl${sc.show ? ' rs-on' : ''}" data-a="spots" title="在画布上标出所有网络的问题点"><span class="rs-sw"></span>画布上标出问题点</button><span class="rs-grow"></span>${sc.busy ? '' : '<button data-a="scan">↻ 重新体检</button>'}</div>`;
+		}
+		box.innerHTML = html;
+		box.querySelectorAll<HTMLElement>('[data-a="scan"]').forEach((b) => b.addEventListener('click', () => this.cb.onScan()));
+		box.querySelectorAll<HTMLElement>('[data-a="spots"]').forEach((b) => b.addEventListener('click', () => this.cb.onSpots(!this.state?.scan.show)));
+		box.querySelectorAll<HTMLElement>('.rs-netrow').forEach((el) => el.addEventListener('click', () => this.cb.onScanPick(el.dataset.net!)));
 	}
 
 	private renderVerdict(a: NetAnalysis | null): void {
@@ -337,6 +411,14 @@ export class Hud {
 		pill.style.background = v.color;
 		pill.hidden = v.label === '—';
 		q('sum').textContent = v.summary;
+		const tag = a ? CLASS_TAG[signalClass(a.net)] : null;
+		const clsEl = q('cls');
+		clsEl.hidden = !tag;
+		if (tag) {
+			clsEl.textContent = tag.text;
+			clsEl.title = tag.tip;
+			clsEl.className = `rs-cls ${signalClass(a!.net)}`;
+		}
 		const box = q('metrics');
 		if (!a || v.level === 'na') {
 			box.innerHTML = '';
