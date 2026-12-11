@@ -1,4 +1,4 @@
-/** OSD 悬浮控制条：网络、参考平面、频率、透明度、指标读数、问题列表。可拖动。 */
+/** OSD 悬浮控制条：网络、参考平面、频率、透明度、指标读数、问题列表。可拖动。回流图形本身由编辑器原生渲染（见 native.ts）。 */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import { FREQ_LABEL, KIND_LABEL, SEV_COLOR, SEV_LABEL } from '../shared/viz.ts';
 
@@ -7,17 +7,18 @@ export interface HudState {
 	analysis: NetAnalysis | null;
 	plane: number;
 	freqIdx: number;
-	opacity: number;
-	streams: boolean;
+	/** 图层透明度百分比 0..95 */
+	transparency: number;
 	busy: boolean;
 	message: string;
+	/** 绘制统计（图形数、耗时） */
+	drawInfo: string;
 }
 
 export interface HudCallbacks {
 	onFreq: (idx: number) => void;
-	onOpacity: (v: number) => void;
+	onTransparency: (v: number) => void;
 	onPlane: (idx: number) => void;
-	onStreams: (on: boolean) => void;
 	onIssue: (issue: Issue) => void;
 	onRefresh: () => void;
 	onPanel: () => void;
@@ -25,13 +26,16 @@ export interface HudCallbacks {
 }
 
 const CSS = `
-#returnscope-hud{position:fixed;z-index:6;min-width:430px;max-width:560px;background:rgba(13,17,23,.88);color:#d5dde6;border:1px solid #30363d;border-radius:8px;
- font:12px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.45);backdrop-filter:blur(3px);user-select:none}
+#returnscope-hud{position:fixed;z-index:6;width:max-content;min-width:440px;max-width:620px;background:rgba(13,17,23,.92);color:#d5dde6;border:1px solid #30363d;border-radius:8px;
+ font:12px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.45);user-select:none}
 #returnscope-hud *{box-sizing:border-box}
 #returnscope-hud .rs-row{display:flex;align-items:center;gap:8px;padding:5px 10px}
 #returnscope-hud .rs-head{cursor:move;border-bottom:1px solid #262e38}
-#returnscope-hud .rs-brand{font-weight:700;color:#fff;letter-spacing:1px}
-#returnscope-hud .rs-net{color:#7ee787;font-weight:600;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#returnscope-hud .rs-brand{font-weight:700;color:#fff;letter-spacing:1px;white-space:nowrap;flex:none}
+#returnscope-hud .rs-net{color:#7ee787;font-weight:600;max-width:170px;min-width:60px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+#returnscope-hud .rs-head select{max-width:170px;flex:0 1 auto;min-width:0}
+#returnscope-hud .rs-head button{flex:none;white-space:nowrap}
+#returnscope-hud .rs-info{color:#6e7b88;font-size:11px;white-space:nowrap}
 #returnscope-hud .rs-grow{flex:1}
 #returnscope-hud select,#returnscope-hud button{font:inherit;background:#21262d;color:#d5dde6;border:1px solid #30363d;border-radius:4px;padding:1px 6px;cursor:pointer}
 #returnscope-hud button:hover,#returnscope-hud select:hover{border-color:#58a6ff}
@@ -74,14 +78,16 @@ export class Hud {
 <div class="rs-row rs-head"><span class="rs-brand">回流透视</span><span class="rs-net" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
 	<select data-k="plane" title="查看哪个参考平面上的回流"></select><button data-k="refresh" title="重新读取 PCB">⟳</button><button data-k="panel" title="打开详细面板">详细</button><button data-k="close" title="关闭 OSD">✕</button></div>
 <div class="rs-row"><label title="从 DC 到高频，回流从电阻最小路径收拢到电感最小路径">频率 <input type="range" data-k="freq" min="0" max="${FREQ_LABEL.length - 1}" step="1"><b data-k="freqLabel"></b></label>
-	<label>透明度 <input type="range" data-k="opacity" min="10" max="100" step="5"></label><label><input type="checkbox" data-k="streams"> 流线</label></div>
+	<label title="叠加图形所在图层（顶层装配层）的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
 <div class="rs-row rs-metrics" data-k="metrics"></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues" style="display:none"></div>`;
 		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
 		q<HTMLInputElement>('freq').addEventListener('input', (e) => cb.onFreq(Number((e.target as HTMLInputElement).value)));
-		q<HTMLInputElement>('opacity').addEventListener('input', (e) => cb.onOpacity(Number((e.target as HTMLInputElement).value) / 100));
-		q<HTMLInputElement>('streams').addEventListener('change', (e) => cb.onStreams((e.target as HTMLInputElement).checked));
+		q<HTMLInputElement>('transparency').addEventListener('change', (e) => cb.onTransparency(Number((e.target as HTMLInputElement).value)));
+		q<HTMLInputElement>('transparency').addEventListener('input', (e) => {
+			q('tLabel').textContent = `${(e.target as HTMLInputElement).value}%`;
+		});
 		q<HTMLSelectElement>('plane').addEventListener('change', (e) => cb.onPlane(Number((e.target as HTMLSelectElement).value)));
 		q('refresh').addEventListener('click', () => cb.onRefresh());
 		q('panel').addEventListener('click', () => cb.onPanel());
@@ -135,8 +141,9 @@ export class Hud {
 		q('spin').innerHTML = s.busy ? '<span class="rs-spin"></span>' : '';
 		q<HTMLInputElement>('freq').value = String(s.freqIdx);
 		q('freqLabel').textContent = FREQ_LABEL[s.freqIdx];
-		q<HTMLInputElement>('opacity').value = String(Math.round(s.opacity * 100));
-		q<HTMLInputElement>('streams').checked = s.streams;
+		q<HTMLInputElement>('transparency').value = String(s.transparency);
+		q('tLabel').textContent = `${s.transparency}%`;
+		q('info').textContent = s.drawInfo;
 		const a = s.analysis;
 		const key = a ? `${a.net}|${a.freq}|${a.planes.map((p) => p.name).join(',')}|${s.plane}|${a.issues.length}|${a.metrics.deltaLnH}` : 'none';
 		if (key !== this.lastKey) {

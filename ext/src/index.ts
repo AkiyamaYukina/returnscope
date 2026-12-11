@@ -1,7 +1,7 @@
 /**
  * 回流透视 ReturnScope —— 插件主进程
  *  - 顶部菜单：画布叠加显示（OSD）/ 打开面板 / 全板扫描 / 回流实验室示例板 / 关于
- *  - OSD：直接叠加在 PCB 画布上的回流显示（见 src/osd/），不向工程写入任何图元
+ *  - OSD：把回流密度画成顶层装配层上的原生填充图形，由编辑器自己渲染（见 src/osd/native.ts）
  *  - 把 PCB 选中与图元变化事件经消息总线转发给面板（事件接口仅主进程可用）
  */
 import extensionConfig from '../extension.json' with { type: 'json' };

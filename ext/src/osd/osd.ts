@@ -1,14 +1,13 @@
 /**
- * OSD 控制器：跟随画布选中的走线，后台求解回流分布，叠加显示在 PCB 上。
- * 运行在扩展主进程（与编辑器同一页面），不向工程写入任何图元。
+ * OSD 控制器：跟随画布选中的走线，后台求解回流分布，并把结果画成 PCB 上的原生图形（见 native.ts）。
+ * 显示由编辑器自己的引擎完成，缩放/平移没有额外开销。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import { Engine } from '../panel/engine.ts';
 import { extractBoard, readSelection, locate } from '../panel/extract.ts';
 import { FREQS } from '../shared/viz.ts';
-import { HostView } from './host.ts';
-import { Overlay } from './overlay.ts';
+import { NativeLayer } from './native.ts';
 import { Hud, type HudState } from './hud.ts';
 
 const EVT_SELECT = 'returnscope-osd-select';
@@ -20,10 +19,19 @@ export interface OsdOptions {
 	maxNodes?: number;
 }
 
+/** 当前可见的 PCB 编辑区（只用来摆放控制条） */
+function findPcbFrame(): HTMLIFrameElement | null {
+	const frames = Array.from(document.querySelectorAll('iframe')).filter((f) => {
+		if (!/entry=pcb/.test(f.src)) return false;
+		const r = f.getBoundingClientRect();
+		return r.width > 50 && r.height > 50;
+	});
+	return frames[0] ?? null;
+}
+
 export class Osd {
 	enabled = false;
-	readonly host = new HostView();
-	private overlay: Overlay | null = null;
+	readonly native = new NativeLayer();
 	private hud: Hud | null = null;
 	private engine: Engine | null = null;
 	private opts: OsdOptions;
@@ -38,7 +46,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, opacity: 0.75, streams: true, busy: false, message: '' };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, transparency: 45, busy: false, message: '', drawInfo: '' };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -46,60 +54,46 @@ export class Osd {
 
 	async enable(): Promise<{ ok: boolean; reason?: string }> {
 		if (this.enabled) return { ok: true };
-		if (!this.host.attach()) return { ok: false, reason: '没有找到可见的 PCB 画布（请先打开并切换到一个 PCB 文档）' };
-		const view = await this.host.measure();
-		if (!view) {
-			this.host.detach();
-			return { ok: false, reason: '无法测得画布视图变换（当前版本的编辑器可能不支持画布叠加）' };
-		}
+		const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+		if (!doc || Number(doc.documentType) !== 3) return { ok: false, reason: '请先打开并切换到一个 PCB 文档' };
 		this.engine ??= new Engine(true);
-		this.overlay = new Overlay(this.host);
-		this.overlay.opacity = this.state.opacity;
-		this.overlay.showStreams = this.state.streams;
-		this.overlay.mount();
-		this.host.onChange = () => this.overlay?.redraw();
+		this.native.transparency = this.state.transparency;
+		await this.native.begin();
 		this.hud = new Hud({
 			onFreq: (i) => {
 				this.state.freqIdx = i;
 				void this.analyze();
 			},
-			onOpacity: (v) => {
-				this.state.opacity = v;
-				if (this.overlay) {
-					this.overlay.opacity = v;
-					this.overlay.invalidate();
-				}
+			onTransparency: (v) => {
+				this.state.transparency = v;
+				void this.native.setTransparency(v);
 				this.render();
 			},
 			onPlane: (i) => {
 				this.state.plane = i;
-				this.overlay?.set(this.analysis, i);
-				this.render();
-			},
-			onStreams: (on) => {
-				this.state.streams = on;
-				if (this.overlay) {
-					this.overlay.showStreams = on;
-					this.overlay.invalidate();
-				}
+				void this.draw();
 			},
 			onIssue: (iss) => void this.gotoIssue(iss),
 			onRefresh: () => void this.reload(true),
 			onPanel: () => this.opts.openPanel?.(),
-			onClose: () => this.disable(),
+			onClose: () => void this.disable(),
 		});
-		this.hud.mount(this.host.frame!.parentElement ?? document.body, this.host.rect()!);
+		try {
+			const frame = typeof document !== 'undefined' ? findPcbFrame() : null;
+			this.hud.mount(frame?.parentElement ?? document.body, frame ? frame.getBoundingClientRect() : new DOMRect(260, 90, 800, 600));
+		}
+		catch { /* 没有控制条也能用：跟随选中照常工作 */ }
 		this.enabled = true;
 		this.bindHostEvents();
 		this.render();
 		await this.reload(false);
 		const sel = await readSelection();
-		if (sel.net) void this.selectNet(sel.net);
+		if (sel.net) await this.selectNet(sel.net);
 		else this.setMessage('在画布上点选一条走线，这里会显示它的回流路径');
 		return { ok: true };
 	}
 
-	disable(): void {
+	async disable(): Promise<void> {
 		if (!this.enabled) return;
 		this.enabled = false;
 		for (const t of this.timers) clearInterval(t);
@@ -111,19 +105,24 @@ export class Osd {
 			}
 			catch { /* ignore */ }
 		}
-		this.overlay?.unmount();
 		this.hud?.unmount();
-		this.overlay = null;
 		this.hud = null;
-		this.host.detach();
+		await this.native.end();
 	}
 
-	toggle(): Promise<{ ok: boolean; reason?: string }> {
+	async toggle(): Promise<{ ok: boolean; reason?: string }> {
 		if (this.enabled) {
-			this.disable();
-			return Promise.resolve({ ok: true });
+			await this.disable();
+			return { ok: true };
 		}
 		return this.enable();
+	}
+
+	/** 由自己画图引起的图元变化不算"用户改板" */
+	private isOwnChange(props: unknown): boolean {
+		if (Date.now() - this.native.lastChange < 1500) return true;
+		if (Array.isArray(props)) return props.every((p) => p && this.native.own.has(String((p as { primitiveId?: string }).primitiveId)));
+		return false;
 	}
 
 	private bindHostEvents(): void {
@@ -135,15 +134,16 @@ export class Osd {
 				if (net) void this.selectNet(net);
 			});
 			if (eda.pcb_Event.isEventListenerAlreadyExist(EVT_CHANGE)) eda.pcb_Event.removeEventListener(EVT_CHANGE);
-			eda.pcb_Event.addPrimitiveEventListener(EVT_CHANGE, 'all', () => {
+			eda.pcb_Event.addPrimitiveEventListener(EVT_CHANGE, 'all', (_t, props) => {
+				if (this.isOwnChange(props)) return;
 				clearTimeout(this.reloadTimer);
 				this.reloadTimer = window.setTimeout(() => void this.reload(true), 1200);
 			});
 		}
 		catch { /* 事件接口不可用时靠下面的轮询 */ }
-		// 兜底：轮询选中（事件接口为 BETA）；窗口在后台或正在交互时不查
+		// 兜底：轮询选中（事件接口为 BETA）；窗口在后台时不查
 		this.timers.push(window.setInterval(async () => {
-			if (!this.enabled || this.busy || document.hidden || !this.host.visible || this.host.interacting || Date.now() - this.lastEvent < 4000) return;
+			if (!this.enabled || this.busy || document.hidden || Date.now() - this.lastEvent < 4000) return;
 			const sel = await readSelection();
 			if (sel.net) void this.selectNet(sel.net);
 		}, 2000));
@@ -165,6 +165,7 @@ export class Osd {
 		this.render();
 		try {
 			const r = await extractBoard();
+			// 叠加图形自己不参与分析：它在装配层上，本来就不在铜层数据里
 			this.board = r.board;
 			this.version++;
 			this.cache.clear();
@@ -191,11 +192,6 @@ export class Osd {
 		this.state.net = net;
 		this.state.message = '';
 		return this.analyze();
-	}
-
-	/** 测试钩子：立即重绘叠加层 */
-	renderNow(): boolean {
-		return this.overlay?.renderNow() ?? false;
 	}
 
 	private async analyze(): Promise<void> {
@@ -246,13 +242,19 @@ export class Osd {
 		if (!a.ok) this.state.message = a.warnings[0] ?? a.issues[0]?.message ?? '该网络无法求解';
 		else if (a.warnings.length) this.state.message = `⚠ ${a.warnings[0]}`;
 		else this.state.message = '';
-		this.overlay?.set(a, this.state.plane);
+		this.render();
+		await this.draw();
+	}
+
+	/** 把当前分析结果画到装配层上 */
+	private async draw(): Promise<void> {
+		if (!this.enabled) return;
+		const s = await this.native.show(this.analysis, this.state.plane);
+		this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
 		this.render();
 	}
 
 	private async gotoIssue(iss: Issue): Promise<void> {
 		await locate(iss.x, iss.y, 4, iss.trackId);
-		// 定位会改变视图：等编辑器完成后重新测量
-		setTimeout(() => void this.host.measure(), 150);
 	}
 }
