@@ -1,7 +1,10 @@
 /**
- * OSD 控制器：跟随画布选中的走线，后台求解回流分布，并把结果画到 PCB 上。两种显示方式，都由编辑器原生渲染：
- *   - 彩色查看（image.ts）：文档层上的一张带透明度的彩色热力图；查看期间当前层是文档层
- *   - 编辑显示（native.ts）：顶层装配层上的单色嵌套等值区域；不改变当前层，可以边看边布线
+ * OSD 控制器：跟随画布选中的走线，后台求解回流分布，并把结果画到 PCB 上。三种显示方式：
+ *   - 叠加（overlay.ts + view.ts，默认）：PCB 画布正上方的透明图层，按编辑器的视图变换逐帧对齐；
+ *     平滑彩色热力图 + 流动的流线，不写工程、不切图层、不占撤销记录，可以边看边布线
+ *   - 彩色图（image.ts）：文档层上的一张彩色热力图图片，由编辑器渲染；查看期间当前层是文档层
+ *   - 等值区（native.ts）：顶层装配层上的单色嵌套等值区域，由编辑器渲染；不改变当前层
+ * 叠加方式依赖编辑器内部的坐标换算服务；不可用时（编辑器改版）自动改用彩色图。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
@@ -10,6 +13,8 @@ import { extractBoard, readSelection, locate } from '../panel/extract.ts';
 import { FREQS } from '../shared/viz.ts';
 import { NativeLayer } from './native.ts';
 import { ImageLayer } from './image.ts';
+import { Overlay } from './overlay.ts';
+import { PcbView } from './view.ts';
 import { Hud, type HudState, type OsdMode } from './hud.ts';
 
 const EVT_SELECT = 'returnscope-osd-select';
@@ -35,6 +40,7 @@ export class Osd {
 	enabled = false;
 	readonly native = new NativeLayer();
 	readonly image = new ImageLayer();
+	private overlay: Overlay | null = null;
 	private hud: Hud | null = null;
 	private switching: Promise<void> = Promise.resolve();
 	private engine: Engine | null = null;
@@ -50,7 +56,7 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'color', transparency: 20, busy: false, message: '', drawInfo: '' };
+	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, busy: false, message: '', drawInfo: '' };
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
@@ -69,7 +75,21 @@ export class Osd {
 			},
 			onTransparency: (v) => {
 				this.state.transparency = v;
-				void (this.state.mode === 'color' ? this.image.setTransparency(v) : this.native.setTransparency(v));
+				if (this.state.mode === 'overlay') {
+					if (this.overlay) {
+						this.overlay.opacity = 1 - v / 100;
+						this.overlay.invalidate();
+					}
+				}
+				else void (this.state.mode === 'color' ? this.image.setTransparency(v) : this.native.setTransparency(v));
+				this.render();
+			},
+			onAnimate: (on) => {
+				this.state.animate = on;
+				if (this.overlay) {
+					this.overlay.animate = on;
+					this.overlay.invalidate();
+				}
 				this.render();
 			},
 			onMode: (m) => void this.setMode(m),
@@ -89,6 +109,15 @@ export class Osd {
 		catch { /* 没有控制条也能用：跟随选中照常工作 */ }
 		this.enabled = true;
 		this.bindHostEvents();
+		// 叠加方式：刷新绘制读数；PCB 页面被重建（关闭重开文档等）时重新挂接
+		this.timers.push(window.setInterval(() => {
+			if (!this.enabled || this.state.mode !== 'overlay' || document.hidden) return;
+			if (this.overlay && !this.overlay.alive) void this.reattachOverlay();
+			if (this.analysis) {
+				this.state.drawInfo = this.overlayInfo();
+				this.render();
+			}
+		}, 1000));
 		this.render();
 		await this.reload(false);
 		const sel = await readSelection();
@@ -112,12 +141,54 @@ export class Osd {
 		this.hud?.unmount();
 		this.hud = null;
 		await this.switching;
+		this.overlay?.unmount();
+		this.overlay = null;
 		await this.native.end();
 		await this.image.end();
 	}
 
+	private overlayInfo(): string {
+		const s = this.overlay?.stats;
+		return s ? `叠加 · ${s.ms.toFixed(1)} ms/次 · ${s.fps.toFixed(0)} 次/秒` : '';
+	}
+
+	private async endRenderer(mode: OsdMode): Promise<void> {
+		if (mode === 'overlay') {
+			this.overlay?.unmount();
+			this.overlay = null;
+		}
+		else if (mode === 'color') await this.image.end();
+		else await this.native.end();
+	}
+
+	/** 挂接画布叠加层；找不到编辑器的坐标换算服务时返回 false */
+	private async attachOverlay(): Promise<boolean> {
+		const view = PcbView.find();
+		if (!view || !(await view.transform())) return false;
+		this.overlay = new Overlay(view);
+		this.overlay.opacity = 1 - this.state.transparency / 100;
+		this.overlay.animate = this.state.animate;
+		this.overlay.mount();
+		this.overlay.set(this.analysis, this.state.plane);
+		return true;
+	}
+
+	private async reattachOverlay(): Promise<void> {
+		this.overlay?.unmount();
+		this.overlay = null;
+		if (!(await this.attachOverlay())) this.setMessage('画布叠加暂时不可用，可切换到"彩色图"');
+	}
+
 	private async beginRenderer(mode: OsdMode): Promise<void> {
-		if (mode === 'color') {
+		if (mode === 'overlay') {
+			if (await this.attachOverlay()) return;
+			// 编辑器改版、内部服务不可用：退回彩色图
+			this.state.mode = 'color';
+			this.state.transparency = 20;
+			this.state.message = '当前编辑器版本不支持画布叠加，已改用"彩色图"显示';
+			await this.beginRenderer('color');
+		}
+		else if (mode === 'color') {
 			this.image.transparency = this.state.transparency;
 			await this.image.begin();
 		}
@@ -131,11 +202,10 @@ export class Osd {
 	setMode(mode: OsdMode): Promise<void> {
 		this.switching = this.switching.then(async () => {
 			if (!this.enabled || mode === this.state.mode) return;
-			if (this.state.mode === 'color') await this.image.end();
-			else await this.native.end();
+			await this.endRenderer(this.state.mode);
 			this.state.mode = mode;
-			// 两种方式的图层不同，透明度各用合适的默认值
-			this.state.transparency = mode === 'color' ? 20 : 45;
+			// 各方式的图层不同，透明度各用合适的默认值
+			this.state.transparency = mode === 'overlay' ? 25 : mode === 'color' ? 20 : 45;
 			await this.beginRenderer(mode);
 			this.render();
 			await this.draw();
@@ -287,7 +357,11 @@ export class Osd {
 	/** 把当前分析结果画到 PCB 上 */
 	private async draw(): Promise<void> {
 		if (!this.enabled) return;
-		if (this.state.mode === 'color') {
+		if (this.state.mode === 'overlay') {
+			this.overlay?.set(this.analysis, this.state.plane);
+			this.state.drawInfo = this.analysis ? this.overlayInfo() : '';
+		}
+		else if (this.state.mode === 'color') {
 			const s = await this.image.show(this.analysis, this.state.plane);
 			this.state.drawInfo = this.analysis && s.width ? `${s.width}×${s.height} · ${s.kb} KB · ${s.ms.toFixed(0)} ms` : '';
 		}

@@ -1,9 +1,9 @@
-/** OSD 悬浮控制条：网络、参考平面、频率、透明度、指标读数、问题列表。可拖动。回流图形本身由编辑器原生渲染（见 native.ts）。 */
+/** OSD 悬浮控制条：网络、参考平面、显示方式、频率、透明度、动画、指标读数、问题列表。可拖动。回流图形见 overlay.ts / image.ts / native.ts。 */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import { FREQ_LABEL, KIND_LABEL, SEV_COLOR, SEV_LABEL } from '../shared/viz.ts';
 
-/** color：文档层彩色热力图（查看用）；bands：装配层单色等值区域（可边看边布线） */
-export type OsdMode = 'color' | 'bands';
+/** overlay：画布正上方的叠加层（默认）；color：文档层彩色热力图图片；bands：装配层单色等值区域 */
+export type OsdMode = 'overlay' | 'color' | 'bands';
 
 export interface HudState {
 	net: string;
@@ -13,6 +13,8 @@ export interface HudState {
 	mode: OsdMode;
 	/** 图层透明度百分比 0..95 */
 	transparency: number;
+	/** 叠加方式下流线是否流动 */
+	animate: boolean;
 	busy: boolean;
 	message: string;
 	/** 绘制统计（图形数、耗时） */
@@ -23,6 +25,7 @@ export interface HudCallbacks {
 	onFreq: (idx: number) => void;
 	onTransparency: (v: number) => void;
 	onMode: (m: OsdMode) => void;
+	onAnimate: (on: boolean) => void;
 	onPlane: (idx: number) => void;
 	onIssue: (issue: Issue) => void;
 	onRefresh: () => void;
@@ -87,9 +90,9 @@ export class Hud {
 		this.el.innerHTML = `
 <div class="rs-row rs-head"><span class="rs-brand">回流透视</span><span class="rs-net" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
 	<select data-k="plane" title="查看哪个参考平面上的回流"></select><button data-k="refresh" title="重新读取 PCB">⟳</button><button data-k="panel" title="打开详细面板">详细</button><button data-k="close" title="关闭 OSD">✕</button></div>
-<div class="rs-row"><span class="rs-seg"><button data-k="modeColor" title="彩色热力图，画在文档层上。查看期间当前层会切到文档层，不能布线">彩色查看</button><button data-k="modeBands" title="单色等值区域，画在顶层装配层上。不改变当前层，可以边看边布线">编辑显示</button></span>
+<div class="rs-row"><span class="rs-seg"><button data-k="modeOverlay" title="平滑彩色热力图 + 流动的流线，直接叠加在 PCB 画布上方并随视图同步。不写进工程、不切换图层，可以边看边布线">叠加</button><button data-k="modeColor" title="高分辨率彩色热力图，画在文档层上。查看期间当前层会切到文档层，不能布线">彩色图</button><button data-k="modeBands" title="单色等值区域，画在顶层装配层上。不改变当前层">等值区</button></span>
 	<label title="从 DC 到高频，回流从电阻最小路径收拢到电感最小路径">频率 <input type="range" data-k="freq" min="0" max="${FREQ_LABEL.length - 1}" step="1"><b data-k="freqLabel"></b></label>
-</div><div class="rs-row"><label title="叠加图形所在图层的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
+</div><div class="rs-row"><label title="叠加图形所在图层的透明度">透明度 <input type="range" data-k="transparency" min="0" max="90" step="5"><b data-k="tLabel" style="min-width:34px"></b></label><label data-k="animWrap" title="流线上的短划沿回流方向流动">动画 <input type="checkbox" data-k="animate"></label><span class="rs-grow"></span><span class="rs-info" data-k="info"></span></div>
 <div class="rs-row rs-metrics" data-k="metrics"></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues" style="display:none"></div>`;
@@ -100,7 +103,9 @@ export class Hud {
 			q('tLabel').textContent = `${(e.target as HTMLInputElement).value}%`;
 		});
 		q<HTMLSelectElement>('plane').addEventListener('change', (e) => cb.onPlane(Number((e.target as HTMLSelectElement).value)));
+		q('modeOverlay').addEventListener('click', () => cb.onMode('overlay'));
 		q('modeColor').addEventListener('click', () => cb.onMode('color'));
+		q<HTMLInputElement>('animate').addEventListener('change', (e) => cb.onAnimate((e.target as HTMLInputElement).checked));
 		q('modeBands').addEventListener('click', () => cb.onMode('bands'));
 		q('refresh').addEventListener('click', () => cb.onRefresh());
 		q('panel').addEventListener('click', () => cb.onPanel());
@@ -157,7 +162,10 @@ export class Hud {
 		q<HTMLInputElement>('transparency').value = String(s.transparency);
 		q('tLabel').textContent = `${s.transparency}%`;
 		q('info').textContent = s.drawInfo;
+		q('modeOverlay').classList.toggle('rs-on', s.mode === 'overlay');
 		q('modeColor').classList.toggle('rs-on', s.mode === 'color');
+		q<HTMLInputElement>('animate').checked = s.animate;
+		q('animWrap').style.display = s.mode === 'overlay' ? '' : 'none';
 		q('modeBands').classList.toggle('rs-on', s.mode === 'bands');
 		const a = s.analysis;
 		const key = a ? `${a.net}|${a.freq}|${a.planes.map((p) => p.name).join(',')}|${s.plane}|${a.issues.length}|${a.metrics.deltaLnH}` : 'none';
