@@ -1,0 +1,213 @@
+/**
+ * 由回流解计算工程指标：
+ *  - 单元面电流密度（显示用）
+ *  - 等效回流路径长度：∫|K|dA / I（理想情况下≈走线长度，绕行时变长）
+ *  - 磁偶极矩 m 与等效环路面积 A = |m|/I（差模辐射的直接来源）
+ *  - 磁能与附加环路电感 ΔL（与"理想参考平面"同网格解相减，走线自感相消）
+ *  - 差模辐射估算与 CISPR 32 B 类限值
+ */
+import type { Grid } from './grid.ts';
+import { rasterizeFilament } from './grid.ts';
+import { MU0, type SolverContext, type PlaneSolution, type CurrentPath } from './solver.ts';
+
+export interface CellField {
+	/** 单元中心面电流密度实部/虚部 (A/m) */
+	kxr: Float64Array;
+	kyr: Float64Array;
+	kxi: Float64Array;
+	kyi: Float64Array;
+	/** 峰值幅度 √(|Kx|²+|Ky|²) (A/m) */
+	mag: Float32Array;
+	max: number;
+}
+
+export function cellField(g: Grid, p: PlaneSolution): CellField {
+	const { nx, ny, d } = g;
+	const C = nx - 1;
+	const R = ny - 1;
+	const n = C * R;
+	const kxr = new Float64Array(n);
+	const kyr = new Float64Array(n);
+	const kxi = new Float64Array(n);
+	const kyi = new Float64Array(n);
+	const mag = new Float32Array(n);
+	const inv = 1 / (2 * d);
+	let max = 0;
+	for (let j = 0; j < R; j++) {
+		for (let i = 0; i < C; i++) {
+			const c = j * C + i;
+			const a = j * nx + i;
+			kxr[c] = (p.fxr[a] + p.fxr[a + 1]) * inv;
+			kxi[c] = (p.fxi[a] + p.fxi[a + 1]) * inv;
+			kyr[c] = (p.fyr[c] + p.fyr[c + C]) * inv;
+			kyi[c] = (p.fyi[c] + p.fyi[c + C]) * inv;
+			const m = Math.sqrt(kxr[c] * kxr[c] + kxi[c] * kxi[c] + kyr[c] * kyr[c] + kyi[c] * kyi[c]);
+			mag[c] = m;
+			if (m > max) max = m;
+		}
+	}
+	return { kxr, kyr, kxi, kyi, mag, max };
+}
+
+/** 等效回流路径长度 ∫|K|dA / I（m） */
+export function returnPathLength(g: Grid, f: CellField, current: number): number {
+	let s = 0;
+	for (let c = 0; c < f.mag.length; c++) s += f.mag[c];
+	return (s * g.d * g.d) / Math.abs(current);
+}
+
+/** 三维电流元：从 (x,y,za) 到 (x,y,zb) 的竖直电流，或任意直线段 */
+export interface Segment3 {
+	x1: number;
+	y1: number;
+	z1: number;
+	x2: number;
+	y2: number;
+	z2: number;
+	current: number;
+}
+
+/**
+ * 闭合电流系统的磁偶极矩 m = ½∮ r × I dl（A·m²）。
+ * planes 取实部（高频极限下解为实数）；closures 为走线、竖直过孔、引脚连接等其余电流元。
+ * 以 (ox, oy) 为原点以减小非闭合误差的影响。
+ */
+export function magneticMoment(
+	g: Grid,
+	planes: PlaneSolution[],
+	paths: CurrentPath[],
+	closures: Segment3[],
+	ox: number,
+	oy: number,
+): [number, number, number] {
+	const { nx, ny, d, x0, y0 } = g;
+	const C = nx - 1;
+	let mx = 0;
+	let my = 0;
+	let mz = 0;
+	for (const p of planes) {
+		const z = p.z;
+		// x 边：位于 (x_i, y_j + d/2)，电流元 F·d·x̂
+		for (let j = 0; j < ny - 1; j++) {
+			const y = y0 + (j + 0.5) * d - oy;
+			for (let i = 0; i < nx; i++) {
+				const F = p.fxr[j * nx + i];
+				if (F === 0) continue;
+				my += 0.5 * F * d * z;
+				mz -= 0.5 * F * d * y;
+			}
+		}
+		// y 边：位于 (x_i + d/2, y_j)，电流元 F·d·ŷ
+		for (let j = 0; j < ny; j++) {
+			for (let i = 0; i < C; i++) {
+				const F = p.fyr[j * C + i];
+				if (F === 0) continue;
+				const x = x0 + (i + 0.5) * d - ox;
+				mx -= 0.5 * F * d * z;
+				mz += 0.5 * F * d * x;
+			}
+		}
+	}
+	const addSeg = (xa: number, ya: number, za: number, xb: number, yb: number, zb: number, I: number): void => {
+		const rx = (xa + xb) / 2 - ox;
+		const ry = (ya + yb) / 2 - oy;
+		const rz = (za + zb) / 2;
+		const dx = xb - xa;
+		const dy = yb - ya;
+		const dz = zb - za;
+		mx += 0.5 * I * (ry * dz - rz * dy);
+		my += 0.5 * I * (rz * dx - rx * dz);
+		mz += 0.5 * I * (rx * dy - ry * dx);
+	};
+	for (const p of paths) {
+		const pts = p.points;
+		for (let k = 0; k + 3 < pts.length; k += 2) addSeg(pts[k], pts[k + 1], p.z, pts[k + 2], pts[k + 3], p.z, p.current);
+	}
+	for (const s of closures) addSeg(s.x1, s.y1, s.z1, s.x2, s.y2, s.z2, s.current);
+	return [mx, my, mz];
+}
+
+/**
+ * 磁能相关的回路电感项（高频极限，实数解）：
+ *   Lplane = (2/I²)·[ Σ_t Σ_i E(t,p_i) + ½ Σ_i Σ_j E(p_i,p_j) ]
+ *   E(a,b) = (μ0/4π)·d²·Σ_e a_e·(K_{|za−zb|} ∗ b)_e   （x、y 两族边分别计算）
+ * 走线自感项不含在内；用同一网格下"理想参考平面"的 Lplane 相减即得附加电感 ΔL。
+ * 内积用 Parseval 在频域完成，只需正变换。
+ */
+export function planeInductanceTerm(ctx: SolverContext, planes: PlaneSolution[], paths: CurrentPath[], current: number): number {
+	const g = ctx.grid;
+	const { nx, ny, d } = g;
+	const C = nx - 1;
+	const fft = ctx.fft;
+	const { mx } = fft;
+	const MM = fft.size;
+	type Spec = { z: number; xr: Float64Array; xi: Float64Array; yr: Float64Array; yi: Float64Array };
+	const load = (z: number, fx: Float64Array, fy: Float64Array): Spec => {
+		const xr = new Float64Array(MM);
+		const xi = new Float64Array(MM);
+		const yr = new Float64Array(MM);
+		const yi = new Float64Array(MM);
+		for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx; i++) xr[j * mx + i] = fx[j * nx + i];
+		for (let j = 0; j < ny; j++) for (let i = 0; i < C; i++) yr[j * mx + i] = fy[j * C + i];
+		fft.forward(xr, xi, ny - 1);
+		fft.forward(yr, yi, ny);
+		return { z, xr, xi, yr, yi };
+	};
+	const ps = planes.map((p) => load(p.z, p.fxr, p.fyr));
+	const byZ = new Map<number, { fx: Float64Array; fy: Float64Array }>();
+	for (const p of paths) {
+		let f = byZ.get(p.z);
+		if (!f) {
+			f = { fx: new Float64Array(nx * (ny - 1)), fy: new Float64Array(C * ny) };
+			byZ.set(p.z, f);
+		}
+		rasterizeFilament(g, p.points, p.current, f.fx, f.fy);
+	}
+	const ts = [...byZ].map(([z, f]) => load(z, f.fx, f.fy));
+	const E = (a: Spec, b: Spec): number => {
+		const k = ctx.kernel(a.z - b.z);
+		let s = 0;
+		for (let q = 0; q < MM; q++) {
+			s += k[q] * (a.xr[q] * b.xr[q] + a.xi[q] * b.xi[q] + a.yr[q] * b.yr[q] + a.yi[q] * b.yi[q]);
+		}
+		return ((MU0 / (4 * Math.PI)) * d * d * s) / MM;
+	};
+	let W = 0;
+	for (const t of ts) for (const p of ps) W += E(t, p);
+	for (const a of ps) for (const b of ps) W += 0.5 * E(a, b);
+	return (2 * W) / (current * current);
+}
+
+// ---------------- 辐射估算 ----------------
+
+const C0 = 299792458;
+
+/**
+ * 小环差模辐射最大场强（V/m），按 3 m 法电波暗室/开阔场含地面反射（×2，即 Ott 公式 263e−16·f²·A·I/r）。
+ * mAbs = |m|（A·m²，对应电流 I 时的偶极矩）
+ */
+export function loopEField(freq: number, mAbs: number, r = 3): number {
+	const k = (2 * Math.PI * freq) / C0;
+	return 2 * 30 * k * k * mAbs / r;
+}
+
+export const dBuV = (vPerM: number): number => 20 * Math.log10(vPerM * 1e6);
+
+/** CISPR 32 B 类 3 m 辐射限值（dBμV/m），30 MHz–1 GHz 准峰值、1–6 GHz 平均值 */
+export function cispr32ClassB3m(freq: number): number | null {
+	if (freq < 30e6) return null;
+	if (freq <= 230e6) return 40;
+	if (freq <= 1e9) return 47;
+	if (freq <= 3e9) return 50;
+	if (freq <= 6e9) return 54;
+	return null;
+}
+
+/**
+ * 梯形波（占空比 duty、上升时间 tr、峰值电流 ipk、基频 f0）第 n 次谐波电流幅度（A）。
+ * |I_n| = 2·ipk·duty·|sinc(nπ·duty)|·|sinc(nπ·tr·f0)|
+ */
+export function trapezoidHarmonic(n: number, f0: number, ipk: number, tr: number, duty = 0.5): number {
+	const sinc = (x: number): number => (x === 0 ? 1 : Math.sin(x) / x);
+	return 2 * ipk * duty * Math.abs(sinc(n * Math.PI * duty)) * Math.abs(sinc(n * Math.PI * tr * f0));
+}
