@@ -14,7 +14,7 @@ let osd: Osd | null = null;
 /** 画布叠加显示（OSD）开/关。依赖宿主页面结构，不可用时提示改用面板。 */
 export async function toggleOsd(): Promise<void> {
 	try {
-		osd ??= new Osd({ openPanel: () => void open('') });
+		osd ??= new Osd({ openPanel: () => void open(''), openDemo: () => void open('demo') });
 		const r = await osd.toggle();
 		if (!r.ok) eda.sys_Dialog.showInformationMessage(`${r.reason ?? '无法开启画布叠加显示'}\n\n可以改用"打开回流透视面板"。`, '回流透视');
 	}

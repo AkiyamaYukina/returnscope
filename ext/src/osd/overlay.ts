@@ -21,6 +21,9 @@ export interface OverlayStats {
 	fps: number;
 }
 
+/** 建议补的元件（模拟、还没放到板上）用的颜色 */
+const FIX_COLOR = '#ff5ad6';
+
 /** 流动虚线：短划 + 间隔（px）、前进速度（px/ms） */
 const DASH = [6, 10];
 const DASH_SPEED = 0.03;
@@ -322,7 +325,7 @@ export class Overlay {
 		ctx.globalAlpha = 1;
 		const placed: Array<[number, number, number, number]> = [];
 		// 计算范围左上角的说明先占住位置，问题说明避开它
-		const cap = this.labels.preview ? `预览：补上建议的元件之后 · ${this.labels.caption}` : this.labels.caption;
+		const cap = this.labels.preview ? `模拟：假设补上建议的元件（板子还没改） · ${this.labels.caption}` : this.labels.caption;
 		const capX = Math.max(4, Math.min(regionLeft, cw - 8));
 		const capY = Math.max(22, regionTop) - 21;
 		if (cap) {
@@ -351,7 +354,7 @@ export class Overlay {
 		});
 		if (this.fixes.length) this.paintFixes(S, pxPerMm, placed, cw, ch);
 		// 计算范围左上角：哪层铜、什么频率（预览修复后时醒目提示）
-		if (cap) this.tag(capX, capY, cap, this.labels.preview ? '#39ff88' : 'rgba(255,255,255,0.25)', this.labels.preview ? '#cfffe0' : '#cfd8e3', 11.5);
+		if (cap) this.tag(capX, capY, cap, this.labels.preview ? FIX_COLOR : 'rgba(255,255,255,0.25)', this.labels.preview ? '#ffe3f7' : '#cfd8e3', 11.5);
 		return true;
 	}
 
@@ -395,7 +398,8 @@ export class Overlay {
 				if (m && pxPerMm < 16) continue;
 				const key = `${s.net}@${Math.round(px / 60)},${Math.round(py / 30)}`;
 				if (named.has(key)) continue;
-				const w = Math.ceil(ctx.measureText(s.net).width) + 8;
+				const text = `${s.net} · ${ISSUE_TEXT[s.kind]?.short ?? ''}`;
+				const w = Math.ceil(ctx.measureText(text).width) + 8;
 				const r: [number, number, number, number] = [px + 8, py - 8, w, 16];
 				if (placed.some(([X, Y, W, H]) => r[0] < X + W + 2 && r[0] + r[2] + 2 > X && r[1] < Y + H + 1 && r[1] + r[3] + 1 > Y)) continue;
 				placed.push(r);
@@ -406,7 +410,7 @@ export class Overlay {
 				ctx.roundRect(r[0], r[1], r[2], r[3], 4);
 				ctx.fill();
 				ctx.fillStyle = '#e6edf3';
-				ctx.fillText(s.net, r[0] + 4, py + 0.5);
+				ctx.fillText(text, r[0] + 4, py + 0.5);
 			}
 			ctx.globalAlpha = 1;
 		}
@@ -465,7 +469,8 @@ export class Overlay {
 		const items = LEGEND.filter((it) => (it.key !== 'fix' || this.fixes.length) && (it.key !== 'spot' || this.spots.length));
 		const pad = 9;
 		const lh = 19;
-		const w = 226;
+		ctx.font = `11.5px ${FONT}`;
+		const w = Math.max(226, Math.ceil(Math.max(...items.map((it) => ctx.measureText(it.text).width))) + 38 + pad * 2);
 		const h = pad * 2 + 20 + items.length * lh;
 		// 画布四周压着标尺（左、上）和图层栏（下），留出边距
 		const x0 = 30;
@@ -524,21 +529,32 @@ export class Overlay {
 				default: {
 					ctx.beginPath();
 					ctx.arc(ix + 14, cy, 6, 0, Math.PI * 2);
-					if (it.key === 'issue' || it.key === 'spot') {
-						if (it.key === 'spot') {
+					if (it.key === 'frame') {
+						ctx.setLineDash([4, 3]);
+						ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+						ctx.lineWidth = 1;
+						ctx.strokeRect(ix + 2, cy - 6, 24, 12);
+						ctx.setLineDash([]);
+					}
+					else if (it.key === 'issue') {
+						for (const [dx, c] of [[8, SEV_COLOR.high], [21, SEV_COLOR.medium]] as const) {
 							ctx.beginPath();
-							ctx.arc(ix + 14, cy, 5, 0, Math.PI * 2);
-						}
-						ctx.fillStyle = SEV_COLOR.high;
-						ctx.fill();
-						if (it.key === 'spot') {
-							ctx.strokeStyle = '#fff';
-							ctx.lineWidth = 1.5;
-							ctx.stroke();
+							ctx.arc(ix + dx, cy, 5.5, 0, Math.PI * 2);
+							ctx.fillStyle = c;
+							ctx.fill();
 						}
 					}
+					else if (it.key === 'spot') {
+						ctx.beginPath();
+						ctx.arc(ix + 14, cy, 5, 0, Math.PI * 2);
+						ctx.fillStyle = SEV_COLOR.high;
+						ctx.fill();
+						ctx.strokeStyle = '#fff';
+						ctx.lineWidth = 1.5;
+						ctx.stroke();
+					}
 					else {
-						ctx.strokeStyle = it.key === 'term' ? '#70f0ff' : it.key === 'xfer' ? '#2ed573' : '#39ff88';
+						ctx.strokeStyle = it.key === 'term' ? '#70f0ff' : it.key === 'xfer' ? '#2ed573' : FIX_COLOR;
 						ctx.lineWidth = 2;
 						if (it.key === 'fix') ctx.setLineDash([3, 2]);
 						ctx.stroke();
@@ -554,10 +570,10 @@ export class Overlay {
 		});
 	}
 
-	/** 建议补的电容 / 过孔：亮绿色虚线外形，缩得很小时外加一个定位圈 */
+	/** 建议补的电容 / 过孔：品红虚线外形（还没放到板上，不用绿色以免看成"已经好了"），缩得很小时外加一个定位圈 */
 	private paintFixes(S: (x: number, y: number) => [number, number], pxPerMm: number, placed: Array<[number, number, number, number]>, cw: number, ch: number): void {
 		const { ctx } = this;
-		const GREEN = '#39ff88';
+		const GREEN = FIX_COLOR;
 		const poly = (pts: Array<[number, number]>): void => {
 			ctx.beginPath();
 			pts.forEach(([x, y], k) => {
@@ -590,26 +606,28 @@ export class Overlay {
 			if (f.kind === 'cap') {
 				for (const p of f.pads) {
 					poly(rect(p.x, p.y, 0.6, 0.5, f.rotation));
-					ctx.fillStyle = 'rgba(57,255,136,0.35)';
+					ctx.fillStyle = 'rgba(255,90,214,0.35)';
 					ctx.fill();
 					ctx.strokeStyle = GREEN;
 					ctx.stroke();
 				}
 				poly(rect(f.x, f.y, 1.0, 0.5, f.rotation));
-				ctx.fillStyle = 'rgba(57,255,136,0.18)';
+				ctx.fillStyle = 'rgba(255,90,214,0.18)';
 				ctx.fill();
 			}
 			for (const v of f.kind === 'via' ? [f] : f.vias) {
 				const [px, py] = S(v.x, v.y);
 				ctx.beginPath();
 				ctx.arc(px, py, Math.max(2.5, (v.diameter / 2) * pxPerMm), 0, Math.PI * 2);
-				ctx.fillStyle = 'rgba(57,255,136,0.35)';
+				ctx.fillStyle = 'rgba(255,90,214,0.35)';
 				ctx.fill();
 				ctx.strokeStyle = GREEN;
 				ctx.lineWidth = 1.5;
 				ctx.stroke();
 			}
-			const what = f.kind === 'cap' ? `建议补 100nF 电容（${f.at.nets.join('–')}）` : `建议补 ${f.at.nets[0] ?? ''} 过孔`;
+			const what = f.kind === 'cap'
+				? `补 0402 100nF：${f.layer === 2 ? '底层' : '顶层'}，一脚 ${f.pads[0]?.net ?? ''} 一脚 ${f.pads[1]?.net ?? ''}`
+				: `补 ${f.net} 过孔 ${f.diameter.toFixed(2)}/${f.drill.toFixed(2)} mm`;
 			this.callout(cx, cy, what, GREEN, placed, cw, ch, ring);
 		}
 	}

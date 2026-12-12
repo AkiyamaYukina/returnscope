@@ -6,7 +6,7 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { DL_LEVEL, dlClass, levelFrom, signalClass, verdict } from '../src/shared/explain.ts';
+import { DL_LEVEL, dlClass, fixFor, layerLabel, levelFrom, nextClass, setClassOverrides, signalClass, verdict } from '../src/shared/explain.ts';
 import { demoBoard } from '../../core/src/demo.ts';
 import { analyzeNet } from '../../core/src/analyze.ts';
 
@@ -15,9 +15,29 @@ test('信号分类：按网络名粗分', () => {
 		DSI_CLKP: 'fast', SDIO_DAT0: 'fast', FLASH_CS: 'fast', USB_DP: 'fast', SPI_MOSI: 'fast', XTAL_IN: 'fast', CLK: 'fast',
 		SYS_BOOT: 'slow', MCU_EN: 'slow', EN_DCDC: 'slow', LCD_RST: 'slow', IRQ: 'slow', STATUS_LED: 'slow', BL_PWM: 'slow', USB_CC1: 'slow',
 		VBAT: 'power', '3V3': 'power', '+5V': 'power', LDO1_OUT: 'power', DC1SW: 'power', VCC_RTC: 'power',
-		GPIO12: 'other', UART_TX: 'other', VSYNC: 'other', DATA: 'other',
+		UART_TX: 'slow', U1_RXD: 'slow', I2C_SDA: 'slow', SCL1: 'slow', GPIO12: 'slow', ESP_IO4: 'slow',
+		ETH_TXD0: 'fast', RGMII_RXD1: 'fast', USB_EN: 'slow',
+		VSYNC: 'other', DATA: 'other',
 	};
 	for (const [net, cls] of Object.entries(want)) assert.equal(signalClass(net), cls, net);
+	// 猜错了可以手动改：点类型标签依次切换，转回猜测值时去掉手动指定
+	setClassOverrides({});
+	assert.equal(nextClass('DATA'), 'fast');
+	assert.equal(signalClass('DATA'), 'fast');
+	assert.equal(levelFrom({ ok: true, high: 1, medium: 0, net: 'LED1' }), 'warn');
+	setClassOverrides({ LED1: 'fast' });
+	assert.equal(levelFrom({ ok: true, high: 1, medium: 0, net: 'LED1' }), 'bad', '手动改成高速后不再封顶');
+	for (let k = 0; k < 4; k++) nextClass('DATA');
+	setClassOverrides({});
+});
+
+test('改法带上具体数字；图层名统一成中文', () => {
+	const base = { severity: 'high' as const, layer: 1, x: 0, y: 0, message: '' };
+	assert.match(fixFor({ ...base, kind: 'split-crossing', detourMm: 6 }), /3\.0 mm/);
+	assert.match(fixFor({ ...base, kind: 'split-crossing' }), /通到铜皮外/);
+	assert.match(fixFor({ ...base, kind: 'no-return-via', distanceMm: 5.4 }), /5\.4 mm 外/);
+	assert.match(fixFor({ ...base, kind: 'plane-edge', needMm: 0.63 }), /0\.6 mm/);
+	assert.deepEqual(['Top Layer', 'BOTTOM', 'Inner1', 'inner layer 2', 'L2 GND', '顶层'].map(layerLabel), ['顶层', '底层', '内层1', '内层2', 'L2 GND', '顶层']);
 });
 
 test('判定：严重问题为较差，低速/电源封顶为一般', () => {

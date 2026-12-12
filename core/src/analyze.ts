@@ -68,6 +68,8 @@ export interface Issue {
 	distanceMm?: number;
 	/** 跨分割：回流绕过这道缝要多走的路（mm）；缝通到板边、平面上绕不过去时不给 */
 	detourMm?: number;
+	/** 贴边：走线离铜皮边缘至少要留的距离（3h，mm） */
+	needMm?: number;
 	trackId?: string;
 	/** 换层类问题：需要在其间转移回流的参考平面（图层 ID）及其网络 */
 	planes?: number[];
@@ -995,7 +997,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 					const runLen = (edgeRun * len) / n;
 					if (runLen >= 5 * h) {
 						const sm = edgeStart + edgeRun / 2;
-						issues.push({ kind: 'plane-edge', severity: runLen > 30 * h ? 'medium' : 'low', layer: t.layer, trackId: t.id, x: t.x1 + ((t.x2 - t.x1) * sm) / n, y: t.y1 + ((t.y2 - t.y1) * sm) / n, lengthMm: runLen, message: `走线有 ${runLen.toFixed(1)} mm 距 ${r.layer.name} 铜皮边缘/空隙不足 3h（${(3 * h).toFixed(2)} mm），回流受挤压、边缘辐射增大` });
+						issues.push({ kind: 'plane-edge', severity: runLen > 30 * h ? 'medium' : 'low', layer: t.layer, trackId: t.id, x: t.x1 + ((t.x2 - t.x1) * sm) / n, y: t.y1 + ((t.y2 - t.y1) * sm) / n, lengthMm: runLen, needMm: 3 * h, message: `走线有 ${runLen.toFixed(1)} mm 距 ${r.layer.name} 铜皮边缘/空隙不足 3h（${(3 * h).toFixed(2)} mm），回流受挤压、边缘辐射增大` });
 					}
 					edgeStart = -1;
 					edgeRun = 0;

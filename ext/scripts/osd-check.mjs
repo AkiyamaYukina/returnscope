@@ -100,8 +100,16 @@ try {
 	const shotAt = process.argv.indexOf('--shot');
 	if (shotAt > 0 && process.argv[shotAt + 1]) {
 		const prefix = process.argv[shotAt + 1];
-		for (const [name, js] of [['main', "__hud.toggle('board', false)"], ['board', "__hud.toggle('board', true)"], ['settings', "__hud.toggle('settings', true)"]]) {
-			await evaluate(`${js};__hud.update(Object.assign(__hud.state, { notice: '画布叠加暂时连不上编辑器画布，正在自动重试', boardWarn: '使用预设层叠 JLC04161H-7628（近似值）' }))`);
+		await evaluate('window.__s0 = Object.assign({}, __hud.state)');
+		const shots = [
+			['empty', "__hud.toggle('board', false);__hud.update(Object.assign({}, __s0, { net: '', analysis: null, message: '', scan: Object.assign({}, __s0.scan, { rows: null, busy: false }) }))"],
+			['precheck', "__hud.update(Object.assign({}, __s0, { net: '', analysis: null, precheck: { title: '先铺地铜', body: '回流要走在信号线相邻那层的大面积铜皮上（一般是 GND）。这块板还没有铺铜，所以每条网络都算不出回流。', how: '在顶层和底层（4 层板通常是内层）各铺一块 GND 铜皮并填充，再点下面的按钮。' } }))"],
+			['main', "__hud.update(Object.assign({}, __s0, { notice: '画布叠加暂时连不上编辑器画布，正在自动重试', boardWarn: '使用预设层叠 JLC04161H-7628（近似值）' }))"],
+			['board', "__hud.update(Object.assign({}, __s0, { scan: Object.assign({}, __s0.scan, { busy: false, done: 75, rows: window.__rows ?? __s0.scan.rows }) }));__hud.toggle('board', true)"],
+			['settings', "__hud.update(__s0);__hud.toggle('settings', true)"],
+		];
+		for (const [name, js] of shots) {
+			await evaluate(js);
 			await sleep(200);
 			const shot = await send('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 40, width: 460, height: 860, scale: 1 } });
 			fs.writeFileSync(`${prefix}-${name}.png`, Buffer.from(shot.result.data, 'base64'));
@@ -137,6 +145,12 @@ try {
 	}
 	catch (e) {
 		list.push({ name: '拖动：跨过画布 iframe 跟手、拖出视口会被拦住、松手即停、位置记住', ok: false, detail: String(e?.message ?? e) });
+	}
+
+	if (shotAt > 0 && process.argv[shotAt + 1]) {
+		await evaluate('window.__showcase()');
+		const shot = await send('Page.captureScreenshot', { format: 'png' });
+		fs.writeFileSync(`${process.argv[shotAt + 1]}-canvas.png`, Buffer.from(shot.result.data, 'base64'));
 	}
 
 	for (const r of list) {

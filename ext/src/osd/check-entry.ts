@@ -51,8 +51,14 @@ async function newPcbPage(withBus = true): Promise<HTMLIFrameElement> {
 }
 
 /** 模拟宿主：mock-eda 再补上事件、文档、图层等接口 */
-function host(opts: { stackupFails?: boolean } = {}): Any {
-	const m = makeMockEda(demoBoard()) as Any;
+function host(opts: { stackupFails?: boolean; noPour?: boolean; unfilled?: boolean } = {}): Any {
+	const board = demoBoard();
+	if (opts.noPour) board.areas = [];
+	const m = makeMockEda(board) as Any;
+	if (opts.unfilled) {
+		const pours = m.eda.pcb_PrimitivePour.getAll;
+		m.eda.pcb_PrimitivePour.getAll = async () => (await pours()).map((p: Any) => ({ ...p, getCopperRegion: async () => ({ getState_PourFills: () => [] }) }));
+	}
 	const eda = m.eda;
 	const listeners = new Map<string, unknown>();
 	const ev = {
@@ -282,6 +288,70 @@ async function main(): Promise<void> {
 		await cleanup(osd);
 	}
 
+	// 14–20 新手引导：空状态卡片、预检卡片、收起、信号类型、修复清单、体检导航、问题卡片
+	{
+		const m = host();
+		const osd = new Osd();
+		await osd.enable();
+		await sleep(300);
+		const emptyShown = !shadowQ('[data-k="empty"]')?.hidden;
+		m.select('CLK');
+		await until(() => osd.state.analysis?.net === 'CLK', 6000);
+		await sleep(100);
+		const emptyAfter = !shadowQ('[data-k="empty"]')?.hidden;
+		check('没选网络时显示"从这里开始"卡片，选了就收起', emptyShown && !emptyAfter, { emptyShown, emptyAfter });
+
+		const card = shadowQ('[data-k="issues"] .rs-issue');
+		const fixText = card?.querySelector('.rs-ifix')?.textContent ?? '';
+		check('问题卡片带示意图，改法写出这块板的数字', !!card?.querySelector('figure svg') && /3\.0 mm/.test(fixText), { fig: !!card?.querySelector('figure svg'), fixText });
+
+		const pill = (): string => shadowQ('[data-k="pill"]')?.textContent ?? '';
+		const before = pill();
+		(shadowQ('[data-k="cls"]') as HTMLElement).click();
+		await sleep(50);
+		const after = pill();
+		const saved = localStorage.getItem('returnscope.classes');
+		for (let k = 0; k < 3; k++) (shadowQ('[data-k="cls"]') as HTMLElement).click();
+		await sleep(50);
+		check('点信号类型标签切换类型：高速改低速后封顶为"一般"，并记住', before === '较差' && after === '一般' && /CLK/.test(saved ?? '') && pill() === '较差' && !/CLK/.test(localStorage.getItem('returnscope.classes') ?? ''), { before, after, saved, back: pill() });
+
+		(shadowQ('[data-k="min"]') as HTMLElement).click();
+		const box = shadowQ('.rs-box')!;
+		const minState = { cls: box.classList.contains('rs-min'), bodyH: (shadowQ('.rs-body') as HTMLElement).offsetHeight, mini: !shadowQ('[data-k="miniPill"]')?.hidden, saved: localStorage.getItem('returnscope.hudMin') };
+		(shadowQ('[data-k="miniPill"]') as HTMLElement).click();
+		check('控制条可以收起成一行并记住，点结论标签展开', minState.cls && minState.bodyH === 0 && minState.mini && minState.saved === '1' && !box.classList.contains('rs-min'), minState);
+
+		m.select('DATA');
+		await until(() => osd.state.analysis?.net === 'DATA', 6000);
+		await osd.suggestFixes();
+		const text = (osd as Any).fixListText() as string;
+		const copyBtn = shadowQ('[data-k="copyFix"]');
+		const prev = shadowQ('[data-k="prevTag"]')?.textContent ?? '';
+		check('修复建议：可复制放置清单（补什么、坐标、两脚接什么），预览标明是模拟', !!copyBtn && !copyBtn.hidden && /0402 100nF/.test(text) && /GND \(/.test(text) && /模拟/.test(prev), { prev, text: text.split('\n').slice(0, 3).join(' / ') });
+
+		await osd.checkBoard();
+		const probs = (hudOf(osd) as Any).problemNets(osd.state) as string[];
+		hudOf(osd).toggle('board', true);
+		await sleep(50);
+		const firstBtns = Array.from(shadowQ('[data-b="first"]')?.querySelectorAll('button') ?? []).map((b) => (b as HTMLElement).textContent);
+		const cur = osd.state.net;
+		(shadowQ('[data-a="next"]') as HTMLElement).click();
+		await until(() => osd.state.net !== cur, 6000);
+		check('体检：列出"先改这几条"，可以逐条跳到下一个问题网络', probs.length >= 2 && firstBtns.length >= 1 && osd.state.net !== cur && probs.includes(osd.state.net), { probs, firstBtns, from: cur, to: osd.state.net });
+		await cleanup(osd);
+	}
+	for (const [opt, title] of [[{ noPour: true }, '先铺地铜'], [{ unfilled: true }, '铺铜还没填充']] as const) {
+		const m = host(opt);
+		m.select('CLK');
+		const osd = new Osd();
+		await osd.enable();
+		await sleep(300);
+		const pre = shadowQ('[data-k="precheck"]');
+		const r = { shown: !!pre && !pre.hidden, title: shadowQ('[data-k="preT"]')?.textContent, emptyHidden: !!shadowQ('[data-k="empty"]')?.hidden };
+		check(`板子没法分析时先给预检卡片：${title}`, r.shown && r.title === title && r.emptyHidden, r);
+		await cleanup(osd);
+	}
+
 	// 11–12 控制条本身（不经控制器）：Shadow DOM 隔离、体检列表、滑块
 	{
 		host();
@@ -290,7 +360,7 @@ async function main(): Promise<void> {
 		const a = analyzeNet(demoBoard(), 'DATA', { maxNodes: 64 });
 		const rows: ScanRow[] = [];
 		for (let k = 0; k < 75; k++) rows.push({ net: `NET_${k}`, ok: true, deltaLnH: (k * 0.137) % 3, detourMm: k % 9, high: k % 3 === 0 ? 1 : 0, medium: 0, low: 0, top: `第 ${k} 条`, spots: [], ms: 10 });
-		const state: HudState = { net: 'DATA', analysis: a, plane: 0, freqIdx: 6, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', notice: '', boardWarn: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false }, scan: { busy: true, done: 40, total: 75, current: 'X', rows: rows.slice(0, 40), show: true, stale: false } };
+		const state: HudState = { net: 'DATA', analysis: a, plane: 0, freqIdx: 6, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', notice: '', boardWarn: '', precheck: null, drawInfo: '', fix: { available: false, busy: false, report: null, preview: false }, scan: { busy: true, done: 40, total: 75, current: 'X', rows: rows.slice(0, 40), show: true, stale: false } };
 		const hud = new Hud(cb);
 		const f = pcbFrame()!;
 		hud.mount(f.parentElement!, f.getBoundingClientRect());
@@ -345,6 +415,20 @@ async function main(): Promise<void> {
 		return [r.left, r.top, r.width, r.height, window.innerWidth, window.innerHeight];
 	};
 	W.__results = results;
+	// 展示用（--shot）：DATA 网络 + 修复建议预览 + 全板体检点，截整页看画布上的标注
+	W.__showcase = async (): Promise<boolean> => {
+		document.querySelectorAll('#returnscope-hud').forEach((e) => e.remove());
+		const m = host();
+		m.select('DATA');
+		const osd = new Osd();
+		await osd.enable();
+		await until(() => osd.state.analysis?.net === 'DATA');
+		await osd.checkBoard();
+		await osd.suggestFixes();
+		hudOf(osd).toggle('board', false);
+		await sleep(600);
+		return true;
+	};
 	W.__phase = 'drag';
 }
 

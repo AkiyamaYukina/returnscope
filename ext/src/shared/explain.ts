@@ -2,7 +2,7 @@
  * 面向新手的说明文字：每个问题"是什么、为什么不好、怎么改"，整条网络的一句话结论，图例条目。
  * 控制条、画布标注、帮助页、详细面板共用这一份，保证说法一致。
  */
-import type { IssueKind, NetAnalysis } from '../../../core/src/analyze.ts';
+import type { Issue, IssueKind, NetAnalysis } from '../../../core/src/analyze.ts';
 
 /** 拼 HTML 时转义（属性值里的双引号也要转，说明文字里常带引号） */
 export function esc(s: string): string {
@@ -74,6 +74,70 @@ export const ISSUE_TEXT: Record<IssueKind, IssueText> = {
 	},
 };
 
+/** 带这块板具体数字的改法（同类问题合并成一张卡片时，用最严重那一处的数字） */
+export function fixFor(iss: Issue): string {
+	const t = ISSUE_TEXT[iss.kind];
+	const mm = (v: number): string => `${v < 10 ? v.toFixed(1) : v.toFixed(0)} mm`;
+	switch (iss.kind) {
+		case 'split-crossing':
+			return iss.detourMm !== undefined
+				? `缝的一端离走线约 ${mm(iss.detourMm / 2)}：把走线挪到缝外，或从缝的这一端绕过去；缝两侧是不同网络时，可在跨缝处放跨接电容。`
+				: '这道缝一直通到铜皮外，回流在这一层上绕不过去：让走线避开它；缝两侧是不同网络时，可在跨缝处放跨接电容。';
+		case 'no-return-via':
+		case 'far-return-via':
+			return iss.distanceMm !== undefined && Number.isFinite(iss.distanceMm)
+				? `在换层过孔 1–2 mm 内补一个地过孔（两层都是地时）或一颗 100 nF 电容（地和电源之间），现在最近的在 ${mm(iss.distanceMm)} 外。"自动找修复位置"可以帮你找位置。`
+				: t.fix;
+		case 'plane-edge':
+			return iss.needMm !== undefined ? `把走线往铜皮里面挪，离边缘至少 ${mm(iss.needMm)}（线到参考层距离的 3 倍）。` : t.fix;
+		case 'far-ground':
+			return iss.distanceMm !== undefined && Number.isFinite(iss.distanceMm) ? `在引脚旁 1–2 mm 内打一个地过孔，现在最近的在 ${mm(iss.distanceMm)} 外。` : t.fix;
+		default:
+			return t.fix;
+	}
+}
+
+/** 每类问题的示意图（完整的 svg 标记），没有时返回 null */
+export function issueFigure(kind: IssueKind): { svg: string; cap: string } | null {
+	const f = ISSUE_FIG[kind];
+	return f ? { svg: `<svg viewBox="0 0 120 64" xmlns="http://www.w3.org/2000/svg">${FIG_DEFS}${f.svg}</svg>`, cap: f.cap } : null;
+}
+
+/** 每类问题的示意图（120×64，平面图或剖面图），控制条问题卡片里用 */
+const FIG_DEFS = '<defs><marker id="rsa" viewBox="0 0 6 6" refX="5" refY="3" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L6 3L0 6z" fill="#ffb347"/></marker></defs>';
+const CU = '#5a2a2e';
+const RET = 'stroke="#ffb347" stroke-width="2" fill="none" stroke-dasharray="4 3" marker-end="url(#rsa)"';
+export const ISSUE_FIG: Partial<Record<IssueKind, { svg: string; cap: string }>> = {
+	'split-crossing': {
+		cap: '俯视：回流绕到缝的尽头',
+		svg: `<rect x="4" y="6" width="112" height="54" rx="3" fill="${CU}"/><rect x="57" y="6" width="6" height="40" fill="#0b0f14"/><path d="M110 24 H70 V52 H50 V24 H12" ${RET}/><line x1="6" y1="19" x2="114" y2="19" stroke="#fff" stroke-width="2.5"/>`,
+	},
+	'no-return-via': {
+		cap: '剖面：换层后回流要绕远路',
+		svg: `<rect x="4" y="22" width="112" height="5" fill="${CU}"/><rect x="4" y="42" width="112" height="5" fill="${CU}"/><line x1="8" y1="12" x2="36" y2="12" stroke="#fff" stroke-width="2.5"/><line x1="36" y1="12" x2="36" y2="56" stroke="#fff" stroke-width="2.5"/><line x1="36" y1="56" x2="64" y2="56" stroke="#fff" stroke-width="2.5"/><line x1="104" y1="22" x2="104" y2="47" stroke="#2ed573" stroke-width="3"/><path d="M14 30 H100 V40 M100 50 H44" ${RET}/><circle cx="46" cy="34" r="6" fill="none" stroke="#ff4dd8" stroke-width="1.5" stroke-dasharray="2 2"/>`,
+	},
+	'far-return-via': {
+		cap: '剖面：回流通道偏远',
+		svg: `<rect x="4" y="22" width="112" height="5" fill="${CU}"/><rect x="4" y="42" width="112" height="5" fill="${CU}"/><line x1="8" y1="12" x2="40" y2="12" stroke="#fff" stroke-width="2.5"/><line x1="40" y1="12" x2="40" y2="56" stroke="#fff" stroke-width="2.5"/><line x1="40" y1="56" x2="70" y2="56" stroke="#fff" stroke-width="2.5"/><line x1="76" y1="22" x2="76" y2="47" stroke="#2ed573" stroke-width="3"/><path d="M14 30 H72 V40 M72 50 H48" ${RET}/>`,
+	},
+	'plane-edge': {
+		cap: '俯视：回流一侧被铜皮边缘挤住',
+		svg: `<rect x="4" y="30" width="112" height="30" rx="3" fill="${CU}"/><line x1="6" y1="34" x2="114" y2="34" stroke="#fff" stroke-width="2.5"/><path d="M110 40 H12" ${RET}/><path d="M6 31 H114" stroke="#ff6b6b" stroke-width="1" stroke-dasharray="2 2"/>`,
+	},
+	'no-reference': {
+		cap: '剖面：走线下面没有铜',
+		svg: `<rect x="4" y="40" width="30" height="5" fill="${CU}"/><rect x="86" y="40" width="30" height="5" fill="${CU}"/><line x1="10" y1="22" x2="110" y2="22" stroke="#fff" stroke-width="2.5"/><path d="M106 48 C 90 62, 30 62, 14 48" ${RET}/>`,
+	},
+	disconnected: {
+		cap: '俯视：铜皮被整条切开，回流过不去',
+		svg: `<rect x="4" y="6" width="52" height="54" rx="3" fill="${CU}"/><rect x="64" y="6" width="52" height="54" rx="3" fill="${CU}"/><line x1="6" y1="22" x2="114" y2="22" stroke="#fff" stroke-width="2.5"/><path d="M110 30 H70" ${RET}/><path d="M56 26 l8 8 m0 -8 l-8 8" stroke="#ff4757" stroke-width="2.5"/>`,
+	},
+	'far-ground': {
+		cap: '剖面：引脚离地过孔远',
+		svg: `<rect x="4" y="40" width="112" height="5" fill="${CU}"/><rect x="12" y="14" width="16" height="6" fill="#c9a227"/><line x1="28" y1="17" x2="110" y2="17" stroke="#fff" stroke-width="2.5"/><line x1="96" y1="20" x2="96" y2="40" stroke="#2ed573" stroke-width="3"/><path d="M90 30 H28" stroke="#ffb347" stroke-width="2" fill="none" stroke-dasharray="4 3"/>`,
+	},
+};
+
 export type VerdictLevel = 'good' | 'ok' | 'warn' | 'bad' | 'na';
 
 export interface Verdict {
@@ -96,22 +160,55 @@ export const VERDICT_LABEL: Record<VerdictLevel, string> = { good: '优秀', ok:
 /** 按网络名粗分信号类型（只用于排序和提示，不改变计算） */
 export type SignalClass = 'fast' | 'slow' | 'power' | 'other';
 
+/** 几乎不翻转的控制线：名字里带这些就算低速（即使同时带 USB 等字样，如 USB_CC1、USB_EN） */
 const SLOW = /(BOOT|(^|_)EN($|_)|ENABLE|RST|RESET|PWR_?ON|IRQ|(^|_)INT($|_)|LED|KEY|BTN|BUTTON|DET$|SENSE|(^|_)CC\d$|(^|_)TS$|NTC|ADC|PWM|DTR|RTS|CTS|WAKE|SLEEP|STBY|MODE|SEL$)/i;
+/** 高速总线：先于下面的串口词表判断（ETH_TXD0 是高速，UART_TX 是低速） */
+const FAST_BUS = /(ETH|RGMII|RMII|USB|MIPI|DSI|CSI|HDMI|LVDS|DDR|PCIE|SDIO|QSPI|MMC|XTAL|OSC)/i;
+/** 串口、I²C、普通 GPIO：速率低，按低速 */
+const SLOW_IO = /((^|_)U?(TX|RX)D?\d*($|_)|UART|I2C|IIC|(^|_)SDA\d*($|_)|(^|_)SCL\d*($|_)|GPIO|(^|_)IO\d+$)/i;
 const POWER = /(^\+?\d+V\d*|^(VCC|VDD|VBAT|VBUS|VSYS|VIN|VOUT|VREF|VBACKUP|VCORE|VIO|AVDD|DVDD|AVCC|DVCC|PVDD)|LDO|DCDC\d|(^|_)DC\dSW$|_VO\d*$)/i;
 const FAST = /(CLK|SCK|SCLK|DSI|CSI|MIPI|USB_?D[PNM+-]?|(^|_)D[PN]$|SDIO|(^|_)SD_|MMC|FLASH|QSPI|SPI|ETH|RGMII|RMII|HDMI|LVDS|DDR|(^|_)DQ|PCIE|XTAL|OSC|LNA|(^|_)RF|ANT|MOSI|MISO)/i;
 
-export function signalClass(net: string): SignalClass {
+/** 用户手动指定的信号类型（按网络名，控制条上点类型标签切换） */
+const overrides = new Map<string, SignalClass>();
+
+export function setClassOverrides(map: Record<string, SignalClass>): void {
+	overrides.clear();
+	for (const [k, v] of Object.entries(map)) overrides.set(k, v);
+}
+
+export function classOverrides(): Record<string, SignalClass> {
+	return Object.fromEntries(overrides);
+}
+
+/** 按网络名猜的类型（不看手动指定） */
+export function guessClass(net: string): SignalClass {
 	if (SLOW.test(net)) return 'slow';
+	if (FAST_BUS.test(net)) return 'fast';
+	if (SLOW_IO.test(net)) return 'slow';
 	if (POWER.test(net)) return 'power';
 	if (FAST.test(net)) return 'fast';
 	return 'other';
 }
 
+export function signalClass(net: string): SignalClass {
+	return overrides.get(net) ?? guessClass(net);
+}
+
+/** 点类型标签时的切换顺序；回到猜测值时去掉手动指定 */
+export function nextClass(net: string): SignalClass {
+	const order: SignalClass[] = ['fast', 'slow', 'power', 'other'];
+	const next = order[(order.indexOf(signalClass(net)) + 1) % order.length];
+	if (next === guessClass(net)) overrides.delete(net);
+	else overrides.set(net, next);
+	return next;
+}
+
 export const CLASS_TAG: Record<SignalClass, { text: string; tip: string } | null> = {
-	fast: { text: '高速', tip: '按网络名判断为高速信号（时钟、高速总线等），回流路径最要紧' },
-	slow: { text: '低速', tip: '按网络名判断为低速或几乎不翻转的信号（使能、复位、启动、指示灯等），回流绕路影响很小，结论最高只判"一般"。如果它其实是高速信号，请按严重问题处理' },
-	power: { text: '电源', tip: '按网络名判断为电源走线：先保证去耦电容靠近芯片，回流分析仅供参考，结论最高只判"一般"' },
-	other: null,
+	fast: { text: '高速', tip: '高速信号（时钟、高速总线等），回流路径最要紧' },
+	slow: { text: '低速', tip: '低速或几乎不翻转的信号（使能、复位、指示灯、串口、I²C 等），回流绕路影响很小，结论最高只判"一般"' },
+	power: { text: '电源', tip: '电源走线：先保证去耦电容靠近芯片，回流分析仅供参考，结论最高只判"一般"' },
+	other: { text: '信号', tip: '普通信号，按问题和附加电感判定' },
 };
 
 /**
@@ -182,7 +279,17 @@ export const LEGEND = [
 	{ key: 'trace', text: '你选中的信号线' },
 	{ key: 'term', text: '回流进出这层铜皮的位置' },
 	{ key: 'xfer', text: '换层处回流转移的位置' },
-	{ key: 'issue', text: '问题位置（编号同列表）' },
-	{ key: 'fix', text: '建议补的电容 / 过孔' },
+	{ key: 'issue', text: '问题：红 = 严重，橙 = 注意（编号同列表）' },
+	{ key: 'fix', text: '建议补的电容 / 过孔（模拟，还没放）' },
 	{ key: 'spot', text: '全板体检发现的问题点' },
+	{ key: 'frame', text: '虚线框：计算范围' },
 ] as const;
+
+/** 图层名统一成中文（编辑器在英文界面下给的是 Top Layer / Inner1 / Bottom Layer） */
+export function layerLabel(name: string): string {
+	const n = name.trim();
+	if (/^top(\s*layer)?$/i.test(n)) return '顶层';
+	if (/^bottom(\s*layer)?$/i.test(n)) return '底层';
+	const m = /^inner\s*(?:layer\s*)?(\d+)$/i.exec(n);
+	return m ? `内层${m[1]}` : n;
+}

@@ -15,6 +15,8 @@ import { Engine } from '../panel/engine.ts';
 import { scanRowOf } from '../panel/engine-core.ts';
 import { extractBoard, readSelection, locate } from '../panel/extract.ts';
 import { FREQS, FREQ_LABEL } from '../shared/viz.ts';
+import { classOverrides, nextClass, setClassOverrides } from '../shared/explain.ts';
+import type { Fix } from '../../../core/src/optimize.ts';
 import { NativeLayer } from './native.ts';
 import { ImageLayer } from './image.ts';
 import { Overlay } from './overlay.ts';
@@ -29,10 +31,14 @@ const NO_OVERLAY = '画布叠加暂时连不上编辑器画布，正在自动重
 const HINT_PICK = '在画布上点选一条走线，这里会显示它的回流路径';
 /** 分析结果缓存上限（按板子版本、网络、频率） */
 const CACHE_MAX = 24;
+/** 用户手动指定的信号类型（按网络名）存在本地 */
+const CLASS_KEY = 'returnscope.classes';
 
 export interface OsdOptions {
 	/** 打开详细面板（独立窗口）的回调；开发调试时可不提供 */
 	openPanel?: () => void;
+	/** 打开示例板（详细面板里的回流实验室） */
+	openDemo?: () => void;
 	maxNodes?: number;
 }
 
@@ -137,13 +143,17 @@ export class Osd {
 	private notices = new Map<string, string>();
 	state: HudState = {
 		net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false,
-		message: '', notice: '', boardWarn: '', drawInfo: '',
+		message: '', notice: '', boardWarn: '', precheck: null, drawInfo: '',
 		fix: { available: false, busy: false, report: null, preview: false },
 		scan: { busy: false, done: 0, total: 0, current: '', rows: null, show: true, stale: false },
 	};
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
+		try {
+			setClassOverrides(JSON.parse(localStorage.getItem(CLASS_KEY) ?? '{}'));
+		}
+		catch { /* 没存过或存坏了：全按网络名猜 */ }
 	}
 
 	/** 串行执行：前一个操作失败也不影响后一个 */
@@ -227,6 +237,18 @@ export class Osd {
 			onRefresh: () => void this.reload(true, true),
 			onPanel: () => this.opts.openPanel?.(),
 			onClose: () => void this.disable(),
+			onDemo: () => this.opts.openDemo?.(),
+			onCopyFixes: () => this.copyFixes(),
+			onClassCycle: (net) => {
+				nextClass(net);
+				try {
+					localStorage.setItem(CLASS_KEY, JSON.stringify(classOverrides()));
+				}
+				catch { /* 存不了就只在这次有效 */ }
+				// 类型影响结论封顶与体检排序、画布上体检点的轻重
+				this.pushSpots();
+				this.render();
+			},
 		};
 	}
 
@@ -572,6 +594,7 @@ export class Osd {
 			this.board = r.board;
 			this.planeNets = new Set(r.board.areas.map((a) => a.net));
 			this.state.boardWarn = r.warnings.join('；');
+			this.state.precheck = precheckOf(r.board, r.warnings);
 			this.setNotice('read', '');
 			const sig = boardSignature(r.board);
 			if (sig !== this.boardSig) {
@@ -841,9 +864,71 @@ export class Osd {
 		this.render();
 	}
 
+	/** 修复建议的放置清单（纯文本）：补什么、放在哪、两脚接什么，坐标为板子坐标（mm） */
+	private fixListText(): string {
+		const r = this.state.fix.report;
+		if (!r || !r.fixes.length) return '';
+		const p = (x: number, y: number): string => `(${x.toFixed(2)}, ${y.toFixed(2)})`;
+		const f2 = (v: number | undefined): string => (v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(2));
+		const lines = [`回流透视 · ${r.net} 的修复建议（模拟结果，板子还没改）`, `附加电感 ΔL ${f2(r.before)} → ${f2(r.after)} nH`];
+		r.fixes.forEach((f: Fix, i) => {
+			if (f.kind === 'cap') {
+				lines.push(`${i + 1}. 0402 100nF 电容，${f.layer === 2 ? '底层' : '顶层'}，中心 ${p(f.x, f.y)} mm，旋转 ${Math.round(f.rotation)}°`);
+				lines.push(`   焊盘：${f.pads.map((q) => `${q.net} ${p(q.x, q.y)}`).join('，')}`);
+				if (f.vias.length) lines.push(`   安装过孔（${f.vias[0].diameter.toFixed(2)}/${f.vias[0].drill.toFixed(2)} mm）：${f.vias.map((v) => `${v.net} ${p(v.x, v.y)}`).join('，')}`);
+			}
+			else lines.push(`${i + 1}. ${f.net} 过孔 ${f.diameter.toFixed(2)}/${f.drill.toFixed(2)} mm，${p(f.x, f.y)} mm`);
+			lines.push(`   离换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`);
+		});
+		lines.push('坐标为 PCB 坐标，单位 mm（1 mil = 0.0254 mm）；放好后在画布上点一下这条走线即可复算。');
+		return lines.join('\n');
+	}
+
+	/** 复制放置清单：优先用剪贴板接口，不可用时退回 execCommand */
+	private async copyFixes(): Promise<boolean> {
+		const text = this.fixListText();
+		if (!text) return false;
+		try {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+		catch {
+			try {
+				const ta = document.createElement('textarea');
+				ta.value = text;
+				ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+				document.body.appendChild(ta);
+				ta.select();
+				const ok = document.execCommand('copy');
+				ta.remove();
+				return ok;
+			}
+			catch {
+				return false;
+			}
+		}
+	}
+
 	private async gotoIssue(iss: Issue): Promise<void> {
 		await locate(iss.x, iss.y, 4, iss.trackId);
 	}
+}
+
+/** 板级预检：挡住整块板分析的问题，给新手一张说清楚"先做什么"的卡片 */
+export function precheckOf(board: BoardModel, warnings: string[]): HudState['precheck'] {
+	if (board.areas.length) return null;
+	if (warnings.some((w) => w.includes('没有填充结果'))) {
+		return {
+			title: '铺铜还没填充',
+			body: '板上画了铺铜区域，但还没有生成铜皮，回流没有地方走，算不出来。',
+			how: '在嘉立创EDA 里重建所有铺铜（快捷键 Shift+B），再点下面的按钮。',
+		};
+	}
+	return {
+		title: '先铺地铜',
+		body: '回流要走在信号线相邻那层的大面积铜皮上（一般是 GND）。这块板还没有铺铜，所以每条网络都算不出回流。',
+		how: '在顶层和底层（4 层板通常是内层）各铺一块 GND 铜皮并填充，再点下面的按钮。',
+	};
 }
 
 /** 文档标识：优先 uuid，没有时用标签页 ID */
