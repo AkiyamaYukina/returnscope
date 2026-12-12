@@ -2,14 +2,14 @@
  * 板级回流分析流水线：BoardModel + 网络名 → 回流电流分布、指标与问题清单。
  * 板模型单位 mm；求解器内部单位 m。
  */
-import type { BoardModel, CopperLayer, Pad, Region, Track } from './board.ts';
+import type { BoardModel, CopperLayer, Pad, Region, Track, Via } from './board.ts';
 import { LAYER_MULTI } from './board.ts';
 import { makeGrid, cellCenter, type Grid } from './grid.ts';
 import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
 import type { DcResult } from './dc.ts';
 import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, cableCmEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
 import { nearestSet } from './raster.ts';
-import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
+import { dist2PointSeg, pointInRegion, pointInRing, ringArea, ringBBox } from './geom.ts';
 import { buildTopology, type FaceCuts, type Topology } from './topology.ts';
 import { planeGeom, rasterGeom, outlineMaskOf, faceCuts, segmentCover, complement, unionIntervals, type PlaneGeom } from './cuts.ts';
 
@@ -208,9 +208,87 @@ function copperNetAt(board: BoardModel, layer: CopperLayer, x: number, y: number
 	return null;
 }
 
+/** 焊盘铜皮与以 (x, y) 为圆心、半径 tol 的圆有没有重叠：走线线头、过孔焊环压到焊盘边上也算连上 */
 function padContains(p: Pad, x: number, y: number, tol: number): boolean {
 	if (Math.hypot(p.x - x, p.y - y) <= tol) return true;
-	return p.shape.length >= 6 && pointInRing(p.shape, x, y);
+	const r = p.shape;
+	if (r.length < 6) return false;
+	if (pointInRing(r, x, y)) return true;
+	const t2 = tol * tol;
+	for (let i = 0; i < r.length; i += 2) {
+		const j = (i + 2) % r.length;
+		if (dist2PointSeg(x, y, r[i], r[i + 1], r[j], r[j + 1]) <= t2) return true;
+	}
+	return false;
+}
+
+/**
+ * 走线中间接出去的结构（T 形接头、走线从过孔或焊盘上直接穿过）：把这段走线在接点处拆开，否则走线图里
+ * 它们互不相连，会误报"没布通"。拆开的各段沿用原走线的 id，定位回编辑器仍是那条走线。
+ */
+function splitAtJunctions(tracks: Track[], vias: Via[], pads: Pad[]): Track[] {
+	const out: Track[] = [];
+	for (const b of tracks) {
+		const dx = b.x2 - b.x1;
+		const dy = b.y2 - b.y1;
+		const L2 = dx * dx + dy * dy;
+		const len = Math.sqrt(L2);
+		const cuts: Array<[number, number, number]> = []; // [t, x, y]
+		const at = (x: number, y: number, tol: number, snap: boolean): void => {
+			const t = ((x - b.x1) * dx + (y - b.y1) * dy) / L2;
+			const end = Math.max(0.5 * b.width, 0.01);
+			// 落在两端附近的交给端点合并处理
+			if (t * len <= end || (1 - t) * len <= end) return;
+			const px = b.x1 + t * dx;
+			const py = b.y1 + t * dy;
+			if (Math.hypot(px - x, py - y) <= tol) cuts.push(snap ? [t, x, y] : [t, px, py]);
+		};
+		if (len > 1e-6) {
+			for (const a of tracks) {
+				if (a === b || a.layer !== b.layer) continue;
+				const tol = Math.max(0.5 * Math.max(a.width, b.width), 0.01);
+				at(a.x1, a.y1, tol, true);
+				at(a.x2, a.y2, tol, true);
+			}
+			for (const v of vias) at(v.x, v.y, 0.5 * (v.diameter + b.width), true);
+			for (const p of pads) {
+				if (p.layer !== b.layer && p.layer !== LAYER_MULTI) continue;
+				// 焊盘中心在走线中心线上的投影落在焊盘里：走线从焊盘上穿过
+				const t = ((p.x - b.x1) * dx + (p.y - b.y1) * dy) / L2;
+				if (padContains(p, b.x1 + t * dx, b.y1 + t * dy, 0.5 * b.width)) at(p.x, p.y, Infinity, false);
+			}
+		}
+		if (!cuts.length) {
+			out.push(b);
+			continue;
+		}
+		cuts.sort((p, q) => p[0] - q[0]);
+		let x0 = b.x1;
+		let y0 = b.y1;
+		for (const [, x, y] of [...cuts, [1, b.x2, b.y2] as [number, number, number]]) {
+			if (Math.hypot(x - x0, y - y0) < 1e-4) continue;
+			out.push({ ...b, x1: x0, y1: y0, x2: x, y2: y });
+			x0 = x;
+			y0 = y;
+		}
+	}
+	return out;
+}
+
+/** 某层铺铜占板子面积的比例：大面积铺铜的层按参考平面看待；稀疏的信号层上走线下方没铜时，参考平面要隔着它往外找 */
+const fillCache = new WeakMap<BoardModel, Map<number, number>>();
+function layerFill(board: BoardModel, layer: number): number {
+	let m = fillCache.get(board);
+	if (!m) fillCache.set(board, (m = new Map()));
+	let f = m.get(layer);
+	if (f === undefined) {
+		const area = (r: Region): number => Math.abs(ringArea(r.outer)) - r.holes.reduce((s, h) => s + Math.abs(ringArea(h)), 0);
+		const board_ = board.outline.reduce((s, r) => s + area(r), 0);
+		const cu = board.areas.filter((a) => a.layer === layer).reduce((s, a) => s + a.regions.reduce((t, r) => t + area(r), 0), 0);
+		f = board_ > 0 ? cu / board_ : 1;
+		m.set(layer, f);
+	}
+	return f;
 }
 
 function trackLen(t: Track): number {
@@ -258,7 +336,23 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	}
 	if (dual.every((r) => Math.abs(splits[r.layer] - geo[r.layer]) < 0.02)) return analyzeNetCore(board, net, opts);
 	const lIdeal = analyzeNetCore(board, net, { ...base, splits: geo, stopAfter: 'lideal' }).metrics.lIdealNh;
-	const res = analyzeNetCore(board, net, { ...base, splits, idealLnH: lIdeal });
+	let res = analyzeNetCore(board, net, { ...base, splits, idealLnH: lIdeal });
+	if (res.metrics.deltaLnH === undefined && dual.length <= 3) {
+		// 比例是在粗网格上找的：比网格还窄的铜颈在粗网格上可能被看成连着、到了细网格才断开，这时按找到的比例反而走不通。
+		// 退回各层只走一侧的组合里、在当前网格上算得出且电感最小的那个
+		let best: Record<number, number> | null = null;
+		let bl = Infinity;
+		for (let mask = 0; mask < 1 << dual.length; mask++) {
+			const sp = { ...splits };
+			dual.forEach((r, k) => (sp[r.layer] = (mask >> k) & 1));
+			const l = analyzeNetCore(board, net, { ...base, splits: sp, stopAfter: 'lact' }).metrics.lActNh;
+			if (l !== undefined && l < bl) {
+				bl = l;
+				best = sp;
+			}
+		}
+		if (best) res = analyzeNetCore(board, net, { ...base, splits: best, idealLnH: lIdeal });
+	}
 	res.solve.ms = res.solve.ms + g.solve.ms;
 	return res;
 }
@@ -299,10 +393,10 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 
 	// ---- 1. 网络几何与连通 ----
 	const idSet = opts.trackIds ? new Set(opts.trackIds) : null;
-	const tracks = board.tracks.filter((t) => t.net === net && layerById.has(t.layer) && (!idSet || idSet.has(t.id)));
-	if (!tracks.length) return empty(`网络 ${net} 没有可分析的走线`);
 	const vias = board.vias.filter((v) => v.net === net);
 	const pads = board.pads.filter((p) => p.net === net);
+	const tracks = splitAtJunctions(board.tracks.filter((t) => t.net === net && layerById.has(t.layer) && (!idSet || idSet.has(t.id))), vias, pads);
+	if (!tracks.length) return empty(`网络 ${net} 没有可分析的走线`);
 	const T = tracks.length;
 	const V0 = 2 * T;
 	const P0 = V0 + vias.length;
@@ -321,7 +415,7 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			if (Math.hypot(xa - xb, ya - yb) <= tol) uf.union(a, b);
 		}
 		vias.forEach((v, k) => {
-			if (Math.hypot(v.x - xa, v.y - ya) <= v.diameter / 2 + 0.01) uf.union(a, V0 + k);
+			if (Math.hypot(v.x - xa, v.y - ya) <= (v.diameter + wa) / 2) uf.union(a, V0 + k);
 		});
 		pads.forEach((p, k) => {
 			if ((p.layer === la || p.layer === LAYER_MULTI) && padContains(p, xa, ya, wa / 2)) uf.union(a, P0 + k);
@@ -419,7 +513,6 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 	for (const L of usedLayers) {
 		const li = stack.copper.findIndex((c) => c.id === L);
 		const layer = stack.copper[li];
-		const neigh = [stack.copper[li - 1], stack.copper[li + 1]].filter(Boolean) as CopperLayer[];
 		const samples: Array<[number, number]> = [];
 		tracks.forEach((t, k) => {
 			if (t.layer !== L || tCur[k] === 0) return;
@@ -427,7 +520,9 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			for (let s = 0; s <= n; s++) samples.push([t.x1 + ((t.x2 - t.x1) * s) / n, t.y1 + ((t.y2 - t.y1) * s) / n]);
 		});
 		const cands: Ref[] = [];
-		for (const nb of neigh) {
+		// 上下各找一层参考：紧邻层是稀疏的信号层（铺铜不到板子一半）且走线下方没铜时，隔着它再往外找一层
+		// （例如 8 层板 S03 / S04 两层信号相邻，S04 上走线的参考是 S03 外侧的 GND02）。大面积铺铜的层上出现空洞，照常报问题
+		const look = (nb: CopperLayer): Ref | null => {
 			const count = new Map<string, number>();
 			let cov = 0;
 			for (const [x, y] of samples) {
@@ -446,7 +541,16 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 					dom = k;
 				}
 			}
-			if (coverage > 0) cands.push({ layer: nb, fraction: 0, net: dom, coverage });
+			return coverage > 0 ? { layer: nb, fraction: 0, net: dom, coverage } : null;
+		};
+		for (const d of [-1, 1]) {
+			const near = stack.copper[li + d];
+			if (!near) continue;
+			const r = look(near);
+			const far = stack.copper[li + 2 * d];
+			const r2 = (!r || r.coverage < 0.3) && layerFill(board, near.id) < 0.5 && far ? look(far) : null;
+			if (r2 && r2.coverage >= 0.3) cands.push(r2);
+			else if (r) cands.push(r);
 		}
 		let refs = cands.filter((c) => c.coverage >= 0.3);
 		if (refs.length === 2) {
@@ -462,8 +566,11 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 		}
 		else if (refs.length === 1) refs[0].fraction = 1;
 		else {
-			const t = tracks.find((tt) => tt.layer === L)!;
-			issues.push({ kind: 'no-reference', severity: 'high', layer: L, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, message: `${layer.name} 上的走线没有连续的参考平面（相邻层铜皮覆盖 <30%）` });
+			// 没有参考的长度决定严重程度：焊盘出线这种 1 mm 以内的线头影响很小
+			const on = tracks.filter((tt, k) => tt.layer === L && tCur[k] !== 0);
+			const len = on.reduce((a, tt) => a + trackLen(tt), 0);
+			const t = on.reduce((a, b) => (trackLen(b) > trackLen(a) ? b : a), on[0]);
+			issues.push({ kind: 'no-reference', severity: len > 5 ? 'high' : len > 1 ? 'medium' : 'low', layer: L, trackId: t.id, x: (t.x1 + t.x2) / 2, y: (t.y1 + t.y2) / 2, lengthMm: len, message: `${layer.name} 上有 ${len.toFixed(1)} mm 走线下方没有连续的参考平面（相邻层铜皮覆盖 <30%）` });
 			refs = [];
 		}
 		refsOf.set(L, refs);
@@ -783,6 +890,17 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 		compOf.set(pl, compInfo(grid, buildTopology(grid, mask, cuts)));
 	}
 
+	/** 某单元中心是不是该平面网络的铺铜（用于注入点按网络吸附） */
+	const netIs = (pl: number): ((c: number) => boolean) | undefined => {
+		const want = planeNetOf(pl);
+		const layer = layerById.get(pl)!;
+		if (!want || !board.areas.some((a) => a.layer === pl && a.net !== want)) return undefined;
+		return (c: number): boolean => {
+			const [cx, cy] = cellCenter(grid, c);
+			return copperNetAt(board, layer, cx / M, cy / M, net, bbCache) === want;
+		};
+	};
+
 	// ---- 6. 求解 ----
 	const gridKey = `${grid.x0}|${grid.y0}|${grid.d}|${grid.nx}|${grid.ny}`;
 	if (entry && (entry.labels?.split('#')[0] ?? '') !== gridKey) {
@@ -804,7 +922,7 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			const srcs = [];
 			let bad = false;
 			for (const s of list) {
-				const cell = useIdeal ? nearestSet(grid, mask, s.x * M, s.y * M, snapR) : snapCell(grid, mask, compOf.get(pl)!, s.x * M, s.y * M, snapR);
+				const cell = useIdeal ? nearestSet(grid, mask, s.x * M, s.y * M, snapR) : snapCell(grid, mask, compOf.get(pl)!, s.x * M, s.y * M, snapR, netIs(pl));
 				if (cell < 0) {
 					bad = true;
 					break;
@@ -1163,10 +1281,13 @@ function compInfo(g: Grid, topo: Topology): CompInfo {
 }
 
 /**
- * 注入点吸附到铜单元。花焊盘里的过孔在粗网格下会被十字缝切成只有一两格的孤岛，
- * 吸附到它上面会误报"不连通"：最近的铜单元若属于只围着该点（1 mm 内）的小铜块，改吸附到附近的大铜块。
+ * 注入点吸附到铜单元。
+ * - 同一层上常有好几个网络的铺铜（电源层的各个电源岛）。电容焊盘、过孔离自己网络的铺铜边缘只差零点几毫米时，
+ *   最近的铜单元可能属于隔壁网络，吸附上去会误报"不连通"，而且结果随网格粗细跳变：先在附近找同网络（right）的铜。
+ * - 花焊盘里的过孔在粗网格下会被十字缝切成只有一两格的孤岛，吸附到它上面同样会误报：
+ *   最近的铜单元若属于只围着该点（1 mm 内）的小铜块，改吸附到附近的大铜块。
  */
-function snapCell(g: Grid, mask: Uint8Array, comp: CompInfo, x: number, y: number, maxR: number): number {
+function snapCell(g: Grid, mask: Uint8Array, comp: CompInfo, x: number, y: number, maxR: number, right?: (c: number) => boolean): number {
 	const c0 = nearestSet(g, mask, x, y, maxR);
 	if (c0 < 0) return c0;
 	const C = g.nx - 1;
@@ -1179,23 +1300,30 @@ function snapCell(g: Grid, mask: Uint8Array, comp: CompInfo, x: number, y: numbe
 		const b = 4 * k;
 		return comp.bb[b] >= ci - W && comp.bb[b + 2] <= ci + W && comp.bb[b + 1] >= cj - W && comp.bb[b + 3] <= cj + W;
 	};
-	if (!small(c0)) return c0;
-	let best = -1;
-	let bd = Infinity;
-	for (let j = cj - W - 1; j <= cj + W + 1; j++) {
-		if (j < 0 || j >= g.ny - 1) continue;
-		for (let i = ci - W - 1; i <= ci + W + 1; i++) {
-			if (i < 0 || i >= C) continue;
-			const c = j * C + i;
-			if (!mask[c] || small(c)) continue;
-			const dd = (i - ci) ** 2 + (j - cj) ** 2;
-			if (dd < bd) {
+	const wrong = right ? !right(c0) : false;
+	if (!small(c0) && !wrong) return c0;
+	const nearest = (ok: (c: number) => boolean): number => {
+		let best = -1;
+		let bd = Infinity;
+		for (let j = cj - W - 1; j <= cj + W + 1; j++) {
+			if (j < 0 || j >= g.ny - 1) continue;
+			for (let i = ci - W - 1; i <= ci + W + 1; i++) {
+				if (i < 0 || i >= C) continue;
+				const c = j * C + i;
+				const dd = (i - ci) ** 2 + (j - cj) ** 2;
+				if (dd >= bd || !mask[c] || small(c) || !ok(c)) continue;
 				bd = dd;
 				best = c;
 			}
 		}
+		return best;
+	};
+	if (wrong) {
+		const c = nearest(right!);
+		if (c >= 0) return c;
 	}
-	return best >= 0 ? best : c0;
+	const c = nearest(() => true);
+	return c >= 0 ? c : c0;
 }
 
 /** 整板粗网格上的参考平面：掩码、窄缝切边、铜块、封闭孔洞（含窄缝围成的）包围盒 [x0,y0,x1,y1]（mm） */
