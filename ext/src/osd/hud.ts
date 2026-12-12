@@ -480,18 +480,22 @@ ${t ? `<div class="rs-ifix">${esc(t.fix)}</div>` : ''}</div></div>`;
 		btn.disabled = fx.busy || !s.analysis;
 		btn.textContent = fx.busy ? '正在找…' : fx.report ? '↻ 重新找' : '✦ 自动找修复位置';
 		const r = fx.report;
-		const f2 = (v: number | undefined): string => (v === undefined ? '—' : v.toFixed(2));
+		const f2 = (v: number | undefined): string => (v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(2));
 		let info: string;
 		if (r) {
 			const caps = r.fixes.filter((f) => f.kind === 'cap').length;
 			const vias = r.fixes.filter((f) => f.kind === 'via').length;
 			const what = [caps ? `${caps} 颗电容` : '', vias ? `${vias} 个地过孔` : ''].filter(Boolean).join('、');
-			const pct = r.before && r.after !== undefined ? Math.round((1 - r.after / r.before) * 100) : 0;
-			info = r.fixes.length ? `补 <b>${what}</b>，附加电感 <b>↓${pct}%</b>` : `附近没找到能改善的位置${r.skipped[0] ? `：${esc(r.skipped[0].reason)}` : ''}`;
+			const pct = r.before && Number.isFinite(r.before) && r.after !== undefined ? Math.round((1 - r.after / r.before) * 100) : null;
+			info = !r.fixes.length
+				? `附近没找到能改善的位置${r.skipped[0] ? `：${esc(r.skipped[0].reason)}` : ''}`
+				: pct === null
+					? `补 <b>${what}</b>，回流有了就近通道（附加电感 ${f2(r.after)} nH）`
+					: `补 <b>${what}</b>，附加电感 <b>↓${pct}%</b>`;
 		}
 		else info = fx.busy ? '在换层过孔附近找空位并重新计算，约几秒…' : '换层处回流没有就近通道，可以自动找位置补';
 		q('fixInfo').innerHTML = info;
-		q('fixInfo').title = r ? [`附加电感 ΔL ${f2(r.before)} → ${f2(r.after)} nH`, ...r.fixes.map((f, i) => `${i + 1}. ${f.kind === 'cap' ? `100nF 电容（${f.at.nets.join('–')}）` : `${f.at.nets[0]} 过孔`}，离换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f.deltaLBefore.toFixed(2)} → ${f.deltaLAfter.toFixed(2)} nH`)].join('\n') : '';
+		q('fixInfo').title = r ? [`附加电感 ΔL ${f2(r.before)} → ${f2(r.after)} nH`, ...r.fixes.map((f, i) => `${i + 1}. ${f.kind === 'cap' ? `100nF 电容（${f.at.nets.join('–')}）` : `${f.at.nets[0]} 过孔`}，离换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`)].join('\n') : '';
 		q('fixPreview').hidden = !(r && r.fixes.length);
 		q('fixPreview').classList.toggle('rs-on', fx.preview);
 	}

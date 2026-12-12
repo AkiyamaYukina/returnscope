@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SolverContext, solve } from '../src/solver.ts';
-import { planeInductanceTerm, magneticMoment, loopEField, dBuV, cispr32ClassB3m } from '../src/metrics.ts';
+import { planeInductanceTerm, verticalInductance, magneticMoment, loopEField, dBuV, cispr32ClassB3m } from '../src/metrics.ts';
+import { makeGrid, cellAt } from '../src/grid.ts';
 import { microstripScene, slotMask, splitToEdgeMask, MM } from './fixtures.ts';
 
 const h = 0.2 * MM;
@@ -59,4 +60,31 @@ test('实心平面微带的等效环路面积 ≈ 长 × 高，辐射估算量�
 	console.log(`  |m|/I = ${(area * 1e6).toFixed(4)} mm²（长×高 ${(ideal * 1e6).toFixed(4)} mm²）；1 mA @100MHz 3m 估算 ${e100.toFixed(1)} dBμV/m（B 类限值 ${cispr32ClassB3m(100e6)}）`);
 	assert.ok(Math.abs(area / ideal - 1) < 0.1, '等效环路面积应接近 长×高');
 	assert.ok(e100 < 40, '理想微带 1 mA 应远低于限值');
+});
+
+test('平行板腔内两过孔：水平平面电流 + 竖直过孔段 vs 解析 (μ0·t/π)·acosh(s/2r)', () => {
+	const mm = 1e-3;
+	const t = 1.08 * mm;
+	const r = 0.15 * mm;
+	const W = 24 * mm;
+	const g = makeGrid(0, 0, W, W, 0.2 * mm);
+	const cu = new Uint8Array((g.nx - 1) * (g.ny - 1)).fill(1);
+	const ctx = new SolverContext(g);
+	for (const s of [1, 2, 5, 8]) {
+		const y = W / 2;
+		const xA = W / 2 - (s * mm) / 2;
+		const xB = W / 2 + (s * mm) / 2;
+		const A = cellAt(g, xA, y);
+		const B = cellAt(g, xB, y);
+		const planes = [
+			{ z: 0, copper: cu, sources: [{ cell: B, current: 1 }, { cell: A, current: -1 }], thickness: 15e-6, label: 'L2' },
+			{ z: -t, copper: cu, sources: [{ cell: A, current: 1 }, { cell: B, current: -1 }], thickness: 15e-6, label: 'L3' },
+		];
+		const res = solve(ctx, planes, [], { freq: Infinity });
+		const lh = planeInductanceTerm(ctx, res.planes, [], 1);
+		const lv = verticalInductance([{ x1: xA, y1: y, z1: 0, x2: xA, y2: y, z2: -t, current: 1 }, { x1: xB, y1: y, z1: -t, x2: xB, y2: y, z2: 0, current: 1 }], 1, r);
+		const ana = ((MU0 * t) / Math.PI) * Math.acosh((s * mm) / (2 * r));
+		console.log(`  s=${s} mm：水平 ${(lh * 1e9).toFixed(3)} + 竖直 ${(lv * 1e9).toFixed(3)} = ${((lh + lv) * 1e9).toFixed(3)} nH，解析 ${(ana * 1e9).toFixed(3)} nH（${(((lh + lv) / ana - 1) * 100).toFixed(1)}%）`);
+		assert.ok(Math.abs((lh + lv) / ana - 1) < 0.12, `s=${s} mm 时与解析解相差应 <12%`);
+	}
 });

@@ -45,7 +45,8 @@ test('DATA 换层 GND↔3V3：缺就近去耦电容；补电容后 ΔL 下降', 
 	const fixed = analyzeNet(demoBoard({ fixDataDecap: true }), 'DATA');
 	console.log(`  补 C3 后：${fmt(fixed)}`);
 	assert.ok(!fixed.issues.some((i) => i.kind === 'no-return-via'));
-	assert.ok(fixed.metrics.deltaLnH! < bad.metrics.deltaLnH! * 0.8, '补电容后 ΔL 应下降 >20%');
+	// 计入过孔竖直段与电容 ESL 后，1.6 mm 外的电容能把附加电感降 15–20%（只算水平电流时会高估到 20% 以上）
+	assert.ok(fixed.metrics.deltaLnH! < bad.metrics.deltaLnH! * 0.85, '补电容后 ΔL 应下降 >15%');
 });
 
 test('MOSI 贴铺铜边缘；GOOD 对照无高危问题', () => {
@@ -72,4 +73,24 @@ test('参考平面被完全分割：回流不连通时不给 ΔL 数值', () => 
 	assert.equal(r.metrics.deltaLnH, undefined, '回流不连通时 ΔL 不可比，不应给出数值（真机上曾出现负值）');
 	assert.equal(r.metrics.loopAreaMm2, undefined, '回流通路不完整时环路面积也不可比');
 	assert.ok(r.warnings.some((w) => w.includes('不可比')), '应提示 ΔL 不可比');
+});
+
+test('换层处完全没有回流通道：不当成理想的原位转移，ΔL 不给数值', () => {
+	// 删掉板上全部 GND–3V3 去耦电容
+	const b = demoBoard();
+	const caps = new Set(b.components.filter((c) => c.designator.startsWith('C')).flatMap((c) => c.padIds));
+	b.pads = b.pads.filter((p) => !caps.has(p.id));
+	b.components = b.components.filter((c) => !c.designator.startsWith('C'));
+	const r = analyzeNet(b, 'DATA');
+	console.log(`  无电容：${fmt(r)}；警告：${r.warnings.filter((w) => !w.startsWith('网格')).join('；')}`);
+	assert.equal(r.metrics.noReturnPath, true);
+	assert.equal(r.metrics.deltaLnH, undefined, '没有转移通路时附加电感视为无穷大，不能给出（以前会退化成理想值 ≈0）');
+	assert.ok(r.issues.some((i) => i.kind === 'no-return-via' && i.severity === 'high'));
+});
+
+test('网格收敛：附加电感不随网格加密漂移', () => {
+	const a = analyzeNet(demoBoard(), 'DATA', { maxNodes: 96 }).metrics.deltaLnH!;
+	const b = analyzeNet(demoBoard(), 'DATA', { maxNodes: 192 }).metrics.deltaLnH!;
+	console.log(`  DATA：96 节点 ${a.toFixed(3)} nH，192 节点 ${b.toFixed(3)} nH，相差 ${(Math.abs(a / b - 1) * 100).toFixed(1)}%`);
+	assert.ok(Math.abs(a / b - 1) < 0.05, '96 与 192 节点的 ΔL 应相差 <5%（电容本体曾用零宽细丝，自感 ∝ ln(1/d)，不收敛）');
 });

@@ -7,11 +7,15 @@ import { LAYER_MULTI } from './board.ts';
 import { makeGrid, type Grid } from './grid.ts';
 import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
 import type { DcResult } from './dc.ts';
-import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
+import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
 import { fillRegion, fillDisk, fillCapsule, fillRings, nearestSet } from './raster.ts';
 import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
 
 const M = 1e-3; // mm → m
+/** 0402 去耦电容本体的寄生电感（安装过孔作为竖直段另算） */
+const CAP_ESL = 0.4e-9;
+/** 回流过孔与信号过孔之间允许的最小间隙（mm）：理想参考的"紧挨着的回流孔"按它放 */
+const VIA_GAP = 0.15;
 
 export interface AnalyzeOptions {
 	/** Hz；Infinity = 高频（纯电感）极限，0 = 直流 */
@@ -114,6 +118,8 @@ export interface NetAnalysis {
 		loopAreaMm2?: number;
 		/** 每 mA 谐波电流在 100 MHz、3 m 处的估算场强（dBμV/m） */
 		emi100MHzPerMa?: number;
+		/** 有换层点找不到任何回流通道（板上没有对应的去耦电容 / 过孔） */
+		noReturnPath?: boolean;
 	};
 	issues: Issue[];
 	warnings: string[];
@@ -486,6 +492,23 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const idealMm = new Map<number, Array<{ x: number; y: number; current: number }>>();
 	const transferSegs: Segment3[] = [];
 	const capPaths: CurrentPath[] = [];
+	/** 理想参考里的平面间转移：紧挨信号过孔放一个回流孔（最小间距），而不是原位转移 */
+	const idealVert: Segment3[] = [];
+	/** 每颗去耦电容承载的转移电流（用于本体 ESL） */
+	const capCurrent = new Map<string, number>();
+	let noPath = false;
+	const viaAt = (x: number, y: number): number => {
+		let dmin = 0.6;
+		let best = Infinity;
+		for (const v of vias) {
+			const dd = Math.hypot(v.x - x, v.y - y);
+			if (dd < best) {
+				best = dd;
+				dmin = v.diameter;
+			}
+		}
+		return best < 0.05 ? dmin : 0.6;
+	};
 	const terminalsXY: Array<{ px: number; py: number; gx: number; gy: number; pl: number; current: number }> = [];
 	for (const pl of refPlanes.keys()) {
 		sourcesMm.set(pl, []);
@@ -518,8 +541,10 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			const nets = [...new Set(planes.map(planeNetOf))];
 			const what = nets.length > 1 ? `${nets.join('↔')} 去耦电容` : `${nets[0]} 回流过孔`;
 			if (!tl.locs.length) {
+				// 没有任何转移通路：不能当成"原位转移"（那是理想情况），附加电感无法给出
 				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, planes, nets, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
 				for (const [pl, v] of nz) sourcesMm.get(pl)!.push({ x: px, y: py, current: v, kind: 'transfer' });
+				noPath = true;
 				continue;
 			}
 			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
@@ -536,6 +561,19 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			const pos = nz.filter(([, v]) => v > 0);
 			const neg = nz.filter(([, v]) => v < 0);
 			const posSum = pos.reduce((s, [, v]) => s + v, 0);
+			const sMin = viaAt(px, py) + VIA_GAP;
+			for (const [pa, va] of pos) {
+				for (const [pb, vb] of neg) {
+					const cur = (va * -vb) / posSum;
+					idealVert.push({ x1: (px + sMin) * M, y1: py * M, z1: zOf(pb), x2: (px + sMin) * M, y2: py * M, z2: zOf(pa), current: cur });
+				}
+			}
+			for (const l of tl.locs) {
+				if (l.perNet && l.capZ !== undefined) {
+					const key = `${l.x.toFixed(4)},${l.y.toFixed(4)}`;
+					capCurrent.set(key, (capCurrent.get(key) ?? 0) + Math.abs(nz.filter(([, v]) => v > 0).reduce((s2, [, v]) => s2 + v, 0)) * l.w);
+				}
+			}
 			for (const l of tl.locs) {
 				for (const [pa, va] of pos) {
 					for (const [pb, vb] of neg) {
@@ -688,7 +726,9 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		if (Math.hypot(tm.gx - tm.px, tm.gy - tm.py) < 1e-9) continue;
 		pathsIdeal.push({ z: terminalZ(tm), current: tm.current, points: [tm.px * M, tm.py * M, tm.gx * M, tm.gy * M] });
 	}
-	const pathsAct: CurrentPath[] = [...pathsIdeal, ...capPaths];
+	// 电容本体不再用零宽细丝进平面求解（其自感随网格 ∝ ln(1/d)，结果不收敛），改为固定 ESL；
+	// 偶极矩仍包含本体电流，保持电流系统闭合
+	const pathsAct: CurrentPath[] = pathsIdeal;
 	let { inputs, failed } = buildPlanes(false);
 	for (const pl of failed) {
 		const s = sourcesMm.get(pl)![0];
@@ -765,16 +805,23 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			closures.push({ x1: vx * M, y1: vy * M, z1: layerById.get(t.layer)!.z * M, x2: vx * M, y2: vy * M, z2: layerById.get(t2.layer)!.z * M, current: Math.abs(tCur[e.t]) });
 		}
 	});
+	const baseClosures = [...closures];
 	closures.push(...transferSegs);
 	const cx = ((bb[0] + bb[2]) / 2) * M;
 	const cy = ((bb[1] + bb[3]) / 2) * M;
-	const mvec = magneticMoment(grid, hf.planes, pathsAct, closures, cx, cy);
+	const mvec = magneticMoment(grid, hf.planes, [...pathsAct, ...capPaths], closures, cx, cy);
 	metrics.loopAreaMm2 = Math.hypot(...mvec) / Math.abs(I) / (M * M);
 	metrics.emi100MHzPerMa = dBuV(loopEField(100e6, (metrics.loopAreaMm2 * M * M) * 1e-3));
 	// 有参考平面被剔除（注入点附近没有铜皮，或源/受端落在互不相连的铜块上）时，真实回流经电容或其他层绕行，
 	// 模型里没有这条通路，算出的 ΔL 与理想参考不可比（真机上会出现负值），不给数值
 	const dropped = failed.length > 0 || badPlanes.length > 0;
-	if (dropped) {
+	if (noPath) {
+		// 换层处没有任何转移通路：实际回流只能经平面间分布电容或更远的路径，附加电感视为无穷大
+		warnings.push('换层处找不到任何回流通道（板上没有对应的去耦电容或过孔），附加电感无法给出');
+		metrics.noReturnPath = true;
+		metrics.deltaLnH = undefined;
+	}
+	else if (dropped) {
 		warnings.push('有参考平面上的回流不连通，ΔL 与环路面积不可比，未给出数值');
 		metrics.deltaLnH = undefined;
 		metrics.loopAreaMm2 = undefined;
@@ -782,14 +829,18 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	}
 	else if (opts.computeDeltaL !== false && hf.planes.length && entry?.deltaL !== undefined && reuse) metrics.deltaLnH = entry.deltaL;
 	else if (opts.computeDeltaL !== false && hf.planes.length) {
-		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I);
+		// 竖直段（过孔、电容引线）的部分电感与电容本体 ESL：只算水平电流会把换层的附加电感低估约一半
+		const rv = vias.length ? Math.max(0.05, vias.reduce((s2, v) => s2 + v.drill, 0) / vias.length / 2) * M : 0.15e-3;
+		let esl = 0;
+		for (const c of capCurrent.values()) esl += CAP_ESL * (c / I) ** 2;
+		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I) + verticalInductance(closures, I, rv) + esl;
 		const ideal = buildPlanes(true);
 		const keep = new Set(hf.planes.map((p) => p.label));
 		const idealInputs = ideal.inputs.filter((p) => keep.has(p.label));
 		const resI = solve(ctx, idealInputs, pathsIdeal, { freq: Infinity });
 		iterations += resI.iterations;
 		converged = converged && resI.converged;
-		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I);
+		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I) + verticalInductance([...baseClosures, ...idealVert], I, rv);
 		metrics.deltaLnH = (lAct - lIdeal) * 1e9;
 		if (entry) entry.deltaL = metrics.deltaLnH;
 	}
@@ -919,9 +970,12 @@ export function planeMask(board: BoardModel, grid: Grid, pl: number, outlineMask
 			for (const p of board.pads) if (p.layer === LAYER_MULTI && p.net !== a.net) fillDisk(grid, mask, p.x, p.y, (p.drill ?? 0.3) / 2 + 0.15 + board.planeClearance, 0, M);
 		}
 	}
-	for (const p of board.pads) if (p.layer === pl) fillRings(grid, mask, [p.shape], 1, M);
-	for (const t of board.tracks) if (t.layer === pl) fillCapsule(grid, mask, t.x1, t.y1, t.x2, t.y2, t.width / 2, 1, M);
-	for (const v of board.vias) fillDisk(grid, mask, v.x, v.y, v.diameter / 2, 1, M);
+	// 只画与该层铜皮同网络、真正连在平面上的焊盘/走线/过孔。其他网络的过孔在平面上有反焊盘，
+	// 若把它们画成铜，会在反焊盘里形成孤岛，回流注入点吸附上去就会误报"平面不连通"
+	const nets = new Set(board.areas.filter((a) => a.layer === pl).map((a) => a.net));
+	for (const p of board.pads) if (p.layer === pl && nets.has(p.net)) fillRings(grid, mask, [p.shape], 1, M);
+	for (const t of board.tracks) if (t.layer === pl && nets.has(t.net)) fillCapsule(grid, mask, t.x1, t.y1, t.x2, t.y2, t.width / 2, 1, M);
+	for (const v of board.vias) if (nets.has(v.net)) fillDisk(grid, mask, v.x, v.y, v.diameter / 2, 1, M);
 	for (let c = 0; c < C * R; c++) mask[c] &= outlineMask[c];
 	return mask;
 }

@@ -135,6 +135,31 @@ export function magneticMoment(
  * 竖直过孔电流与水平电流无互感，不在此项内。
  * 内积用 Parseval 在频域完成，只需正变换。
  */
+/**
+ * 竖直电流段（信号过孔、端点地孔、平面间回流转移的过孔/电容引线）的部分电感：
+ * 平行细丝互部分电感的闭式解（Neumann 积分，PEEC），自身项取过孔半径作细丝间距（高频表面电流）。
+ * 平面上的水平电流与竖直段正交，互部分电感为零，所以回路电感 = 水平项（planeInductanceTerm）+ 本项。
+ * 段坐标单位 m；返回 Σ_i Σ_j I_i·I_j·M_ij / I²（H）。
+ * 校核：平行板腔内两过孔（t = 1.08 mm、r = 0.15 mm）水平项 + 本项与解析 (μ0·t/π)·acosh(s/2r) 相差 5–10%（偏大）。
+ */
+export function verticalInductance(segs: Segment3[], current: number, radius = 0.15e-3): number {
+	const F = (u: number, rho: number): number => u * Math.asinh(u / rho) - Math.hypot(u, rho);
+	const vs: Array<{ x: number; y: number; lo: number; hi: number; i: number }> = [];
+	for (const s of segs) {
+		if (Math.abs(s.x1 - s.x2) > 1e-9 || Math.abs(s.y1 - s.y2) > 1e-9 || Math.abs(s.z1 - s.z2) < 1e-12 || !s.current) continue;
+		vs.push({ x: s.x1, y: s.y1, lo: Math.min(s.z1, s.z2), hi: Math.max(s.z1, s.z2), i: s.current * Math.sign(s.z2 - s.z1) });
+	}
+	let w = 0;
+	for (const a of vs) {
+		for (const b of vs) {
+			const rho = Math.max(Math.hypot(a.x - b.x, a.y - b.y), radius);
+			const m = (MU0 / (4 * Math.PI)) * (F(a.hi - b.lo, rho) - F(a.lo - b.lo, rho) - F(a.hi - b.hi, rho) + F(a.lo - b.hi, rho));
+			w += a.i * b.i * m;
+		}
+	}
+	return w / (current * current);
+}
+
 export function planeInductanceTerm(ctx: SolverContext, planes: PlaneSolution[], paths: CurrentPath[], current: number): number {
 	const g = ctx.grid;
 	const { nx, ny, d } = g;

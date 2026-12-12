@@ -279,7 +279,8 @@ export function optimizeNet(board: BoardModel, net: string, opts: OptimizeOption
 	const targets = a.issues.filter((i) => TRANSFER.includes(i.kind) && (i.nets?.length ?? 0) >= 1 && (i.planes?.length ?? 0) >= 2);
 	for (const iss of targets) {
 		const at = { x: iss.x, y: iss.y, kind: iss.kind };
-		const base = a.metrics.deltaLnH;
+		// 换层处原本没有任何回流通道：附加电感视为无穷大，任何能给出通路的候选都算改善
+		const base = a.metrics.deltaLnH ?? (a.metrics.noReturnPath ? Infinity : undefined);
 		if (base === undefined) {
 			skipped.push({ at, reason: 'ΔL 不可比（回流不连通），无法评估修复效果' });
 			continue;

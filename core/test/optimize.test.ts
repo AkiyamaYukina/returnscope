@@ -56,3 +56,15 @@ test('修复建议：对照走线不做修改', () => {
 	assert.equal(r.fixes.length, 0);
 	assert.equal(r.after, r.before);
 });
+
+test('修复建议：板上完全没有去耦电容时也能给出位置', () => {
+	const b = demoBoard();
+	const caps = new Set(b.components.filter((c) => c.designator.startsWith('C')).flatMap((c) => c.padIds));
+	b.pads = b.pads.filter((p) => !caps.has(p.id));
+	b.components = b.components.filter((c) => !c.designator.startsWith('C'));
+	const r = optimizeNet(b, 'DATA');
+	console.log(`  无电容：修复 ${r.fixes.length} 处，ΔL ${r.before ?? '无通路'} → ${r.after?.toFixed(3)} nH；跳过：${r.skipped.map((s) => s.reason).join('；') || '无'}`);
+	assert.equal(r.before, undefined);
+	assert.ok(r.fixes.length >= 2 && r.fixes.every((f) => f.kind === 'cap'), '两个换层点都应补上电容');
+	assert.ok(r.after !== undefined && Number.isFinite(r.after));
+});
