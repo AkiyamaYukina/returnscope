@@ -61,4 +61,12 @@ test('真实工程：泰山派 1F 核心板（8 层），焊盘位置与叠层�
 	const usb = analyzeNet(board, 'USB2_HOST2_DM');
 	console.log(`  USB2_HOST2_DM：ΔL ${usb.metrics.deltaLnH?.toFixed(2)} nH，参考 ${usb.refs.map((r) => r.refs.map((x) => x.name).join('+')).join('; ')}`);
 	assert.ok(usb.ok && usb.metrics.deltaLnH! < 0.3, '高速差分线走在完整地平面上');
+	// S06 夹在 POWER05（分成多块电源岛）与 GND07 之间：按距离固定分流时近处的电源岛要承担 65%，ΔL 被算成 6 nH 并误报"换层缺回流通道"
+	const usb3 = analyzeNet(board, 'USB3_HOST1_DP', { maxNodes: 80 });
+	const s06 = usb3.refs.find((r) => r.refs.length === 2)!;
+	const gnd = s06.refs.find((r) => r.net === 'GND')!;
+	console.log(`  USB3_HOST1_DP：${s06.layerName} 回流 ${s06.refs.map((r) => `${r.name} ${Math.round(r.fraction * 100)}%`).join(' + ')}，ΔL ${usb3.metrics.deltaLnH?.toFixed(2)} nH，问题 ${usb3.issues.filter((i) => i.severity !== 'low').map((i) => i.kind).join('、') || '无'}`);
+	assert.ok(gnd.fraction > 0.9, '电源岛承接不了回流，回流应几乎全部走 GND07');
+	assert.ok(usb3.metrics.deltaLnH! < 3);
+	assert.ok(!usb3.issues.some((i) => i.severity === 'high'));
 });

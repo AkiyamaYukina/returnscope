@@ -44,6 +44,12 @@ export interface AnalyzeOptions {
 	window?: [number, number, number, number];
 	/** 指定求偶极矩（环路面积）的原点（mm）；电流系统闭合时结果与原点无关，用于验证 */
 	momentOrigin?: [number, number];
+	/** 内部：夹在两个参考平面之间的走线层的分流（走线层 ID → 分到第一个参考平面的比例）。不给时按能量最小自动求 */
+	splits?: Record<number, number>;
+	/** 内部：只算到某一步就返回（grid 计算区域；lact 实际环路电感；lideal 理想参考的环路电感） */
+	stopAfter?: 'grid' | 'lact' | 'lideal';
+	/** 内部：理想参考的环路电感（nH），给了就不再求理想解 */
+	idealLnH?: number;
 }
 
 interface CacheEntry {
@@ -132,6 +138,9 @@ export interface NetAnalysis {
 		emiCm100MHzPerMa?: number;
 		/** 有换层点找不到任何回流通道（板上没有对应的去耦电容 / 过孔） */
 		noReturnPath?: boolean;
+		/** 实际 / 理想参考的环路电感（nH），ΔL 是两者之差 */
+		lActNh?: number;
+		lIdealNh?: number;
 	};
 	issues: Issue[];
 	warnings: string[];
@@ -215,7 +224,46 @@ export function listSignalNets(board: BoardModel): string[] {
 	return [...nets].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN', { numeric: true }));
 }
 
+/**
+ * 单网络回流分析。
+ *
+ * 夹在两个参考平面之间的走线（多层板的内层），回流在两个平面上怎么分不能按距离定死：比如一侧是电源层、
+ * 换层处附近没有去耦电容，而另一侧的地层旁边就有地过孔，高频回流会更多地走地层。这里在分到第一个平面
+ * 0、0.5、1 三个比例下各算一次实际环路电感，取最小处（电流走总磁能最小的路径）；ΔL 的基准仍是按距离分流的理想情况，
+ * 几次计算用同一张网格。只有一个参考平面的走线不受影响。
+ */
 export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions = {}): NetAnalysis {
+	if (opts.splits || opts.stopAfter || opts.idealLnH !== undefined || opts.computeDeltaL === false) return analyzeNetCore(board, net, opts);
+	const g = analyzeNetCore(board, net, { ...opts, stopAfter: 'grid' });
+	const dual = g.ok ? g.refs.filter((r) => r.refs.length === 2) : [];
+	if (!dual.length) return analyzeNetCore(board, net, opts);
+	const gd = g.grid;
+	const window: [number, number, number, number] = [gd.x0, gd.y0, gd.x0 + (gd.nx - 1) * gd.d, gd.y0 + (gd.ny - 1) * gd.d];
+	const base: AnalyzeOptions = { ...opts, window };
+	// 找分流比例只要个大概：同一计算区域、粗一点的网格
+	const probe: AnalyzeOptions = { ...base, maxNodes: Math.min(64, opts.maxNodes ?? 128) };
+	const geo: Record<number, number> = Object.fromEntries(dual.map((r) => [r.layer, r.refs[0].fraction]));
+	const splits = { ...geo };
+	for (const r of dual) {
+		const xs = [0, 0.5, 1];
+		// 算不出的比例（那一层的回流不连通、换层处没有通道）当作代价无穷大：回流不会去走
+		const ys = xs.map((x) => analyzeNetCore(board, net, { ...probe, splits: { ...splits, [r.layer]: x }, stopAfter: 'lact' }).metrics.lActNh ?? Infinity);
+		if (ys.every((y) => !Number.isFinite(y))) continue;
+		const [y0, y1, y2] = ys;
+		// 三点都算得出：过三点的抛物线 y = a·x² + b·x + c（x = 0, 0.5, 1），开口向上且顶点在区间内取顶点；否则取三点里最小的
+		const a = 2 * (y0 - 2 * y1 + y2);
+		const b = -3 * y0 + 4 * y1 - y2;
+		const xv = ys.every(Number.isFinite) && a > 1e-9 ? -b / (2 * a) : NaN;
+		splits[r.layer] = xv > 0 && xv < 1 ? xv : xs[ys.indexOf(Math.min(...ys))];
+	}
+	if (dual.every((r) => Math.abs(splits[r.layer] - geo[r.layer]) < 0.02)) return analyzeNetCore(board, net, opts);
+	const lIdeal = analyzeNetCore(board, net, { ...base, splits: geo, stopAfter: 'lideal' }).metrics.lIdealNh;
+	const res = analyzeNetCore(board, net, { ...base, splits, idealLnH: lIdeal });
+	res.solve.ms = res.solve.ms + g.solve.ms;
+	return res;
+}
+
+function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {}): NetAnalysis {
 	const t0 = now();
 	const freq = opts.freq ?? Infinity;
 	const I = opts.current ?? 1;
@@ -226,7 +274,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const warnings: string[] = [];
 	const issues: Issue[] = [];
 	const stack = board.stackup;
-	const cacheKey = JSON.stringify({ net, maxNodes, cellsPerH, I, d: opts.driverPadId ?? '', t: opts.trackIds ?? null, rTerm, rTr, w: opts.window ?? null });
+	const cacheKey = JSON.stringify({ net, maxNodes, cellsPerH, I, d: opts.driverPadId ?? '', t: opts.trackIds ?? null, rTerm, rTr, w: opts.window ?? null, s: opts.splits ?? null, sa: opts.stopAfter ?? '', il: opts.idealLnH ?? null });
 	let entry = opts.cache?.get(cacheKey) as CacheEntry | undefined;
 	if (opts.cache && !entry) {
 		entry = {};
@@ -406,6 +454,11 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			const hB = Math.abs(refs[1].layer.z - layer.z);
 			refs[0].fraction = hB / (hA + hB);
 			refs[1].fraction = hA / (hA + hB);
+			const sp = opts.splits?.[L];
+			if (sp !== undefined) {
+				refs[0].fraction = sp;
+				refs[1].fraction = 1 - sp;
+			}
 		}
 		else if (refs.length === 1) refs[0].fraction = 1;
 		else {
@@ -569,8 +622,14 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 				noPath = true;
 				continue;
 			}
-			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）` });
-			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个` });
+			// 真正要从这里转移的回流：同网络时是全部转移量；两个网络时是两网络之间的净转移（夹在地和电源之间的内层走线，
+			// 大部分回流走地平面时只有一小部分要经电容转移）。不到三成的降一档
+			const netSum = new Map<string, number>();
+			for (const [pl, v] of nz) netSum.set(planeNetOf(pl), (netSum.get(planeNetOf(pl)) ?? 0) + v);
+			const moved = (nets.length > 1 ? Math.max(...[...netSum.values()].map(Math.abs)) : nz.filter(([, v]) => v > 0).reduce((s2, [, v]) => s2 + v, 0)) / Math.abs(I);
+			const part = moved < 0.95 ? `（约 ${Math.round(moved * 100)}% 的回流要从这里转移）` : '';
+			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: moved >= 0.3 ? 'high' : 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）${part}` });
+			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: moved >= 0.3 ? 'medium' : 'low', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个${part}` });
 			for (const [pl, v] of nz) {
 				for (const l of tl.locs) {
 					const [lx, ly] = l.perNet?.[planeNetOf(pl)] ?? [l.x, l.y];
@@ -702,6 +761,12 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const grid: Grid = makeGrid(x0 * M, y0 * M, x1 * M, y1 * M, d * M);
 	const C = grid.nx - 1;
 	const R = grid.ny - 1;
+	/** 只算到中途时的结果：没有平面解、没有问题清单 */
+	const partial = (m: Partial<NetAnalysis['metrics']> = {}): NetAnalysis => ({
+		net, freq, ok: true, grid: { x0, y0, d, nx: grid.nx, ny: grid.ny }, planes: [], traces: tracksView(), vias: [], sources: [], refs: refsView,
+		metrics: { traceLengthMm: 0, returnPathMm: 0, detourMm: 0, ...m }, issues: [], warnings, solve: { iterations: 0, converged: true, ms: now() - t0 },
+	});
+	if (opts.stopAfter === 'grid') return partial();
 
 	// ---- 5. 参考平面铜皮掩码 ----
 	const outlineMask = outlineMaskOf(grid, board);
@@ -776,6 +841,37 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	// 电容本体不再用零宽细丝进平面求解（其自感随网格 ∝ ln(1/d)，结果不收敛），改为固定 ESL；
 	// 偶极矩仍包含本体电流，保持电流系统闭合
 	const pathsAct: CurrentPath[] = pathsIdeal;
+	// 偶极矩：平面 + 走线 + 端点竖直段 + 换层信号过孔 + 平面间转移
+	const closures: Segment3[] = [];
+	for (const tm of terminalsXY) {
+		// 受端（v>0）：焊盘 → 地点（水平段已在 pathsAct 中）→ 向下到平面；源端反之
+		const zp = layerById.get(tm.pl)!.z * M;
+		closures.push({ x1: tm.gx * M, y1: tm.gy * M, z1: terminalZ(tm), x2: tm.gx * M, y2: tm.gy * M, z2: zp, current: tm.current });
+	}
+	tracks.forEach((t, k) => {
+		// 换层信号过孔：在一条走线终点所在节点，若下一段在别的层，加竖直段
+		if (tCur[k] === 0) return;
+		const end = tCur[k] > 0 ? root(2 * k + 1) : root(2 * k);
+		if (!viaRoots.has(end)) return;
+		for (const e of adj.get(end) ?? []) {
+			const t2 = tracks[e.t];
+			if (e.t === k || tCur[e.t] === 0 || t2.layer === t.layer) continue;
+			const outgoing = (tCur[e.t] > 0) === e.forward;
+			if (!outgoing) continue;
+			const [vx, vy] = nodePos.get(end)!;
+			closures.push({ x1: vx * M, y1: vy * M, z1: layerById.get(t.layer)!.z * M, x2: vx * M, y2: vy * M, z2: layerById.get(t2.layer)!.z * M, current: Math.abs(tCur[e.t]) });
+		}
+	});
+	const baseClosures = [...closures];
+	closures.push(...transferSegs);
+	// 竖直段（过孔、电容引线）的部分电感按过孔孔径平均算
+	const rv = vias.length ? Math.max(0.05, vias.reduce((s2, v) => s2 + v.drill, 0) / vias.length / 2) * M : 0.15e-3;
+	if (opts.stopAfter === 'lideal') {
+		// 只要理想参考的环路电感（双平面分流时 ΔL 的基准固定按距离分流的理想情况）
+		const resI = solve(ctx, buildPlanes(true).inputs, pathsIdeal, { freq: Infinity });
+		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I) + verticalInductance([...baseClosures, ...idealVert], I, rv);
+		return partial({ lIdealNh: lIdeal * 1e9 });
+	}
 	let { inputs, failed } = buildPlanes(false);
 	for (const pl of failed) {
 		const s = sourcesMm.get(pl)![0];
@@ -831,29 +927,6 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	}
 	const traceLen = tracks.reduce((s, t, k) => s + (tCur[k] !== 0 ? (trackLen(t) * Math.abs(tCur[k])) / I : 0), 0);
 	const metrics: NetAnalysis['metrics'] = { traceLengthMm: traceLen, returnPathMm: returnPath, detourMm: Math.max(0, returnPath - traceLen) };
-	// 偶极矩：平面 + 走线 + 端点竖直段 + 换层信号过孔 + 平面间转移
-	const closures: Segment3[] = [];
-	for (const tm of terminalsXY) {
-		// 受端（v>0）：焊盘 → 地点（水平段已在 pathsAct 中）→ 向下到平面；源端反之
-		const zp = layerById.get(tm.pl)!.z * M;
-		closures.push({ x1: tm.gx * M, y1: tm.gy * M, z1: terminalZ(tm), x2: tm.gx * M, y2: tm.gy * M, z2: zp, current: tm.current });
-	}
-	tracks.forEach((t, k) => {
-		// 换层信号过孔：在一条走线终点所在节点，若下一段在别的层，加竖直段
-		if (tCur[k] === 0) return;
-		const end = tCur[k] > 0 ? root(2 * k + 1) : root(2 * k);
-		if (!viaRoots.has(end)) return;
-		for (const e of adj.get(end) ?? []) {
-			const t2 = tracks[e.t];
-			if (e.t === k || tCur[e.t] === 0 || t2.layer === t.layer) continue;
-			const outgoing = (tCur[e.t] > 0) === e.forward;
-			if (!outgoing) continue;
-			const [vx, vy] = nodePos.get(end)!;
-			closures.push({ x1: vx * M, y1: vy * M, z1: layerById.get(t.layer)!.z * M, x2: vx * M, y2: vy * M, z2: layerById.get(t2.layer)!.z * M, current: Math.abs(tCur[e.t]) });
-		}
-	});
-	const baseClosures = [...closures];
-	closures.push(...transferSegs);
 	// 平面电流从吸附后的单元中心注入，竖直段却落在过孔/焊盘的精确位置：补上两者之间的水平连接段，
 	// 电流系统才闭合，偶极矩（环路面积）才与原点无关（以前原点移 20 mm，环路面积能从 4.75 变到 7.65 mm²）
 	const connectors: Segment3[] = [];
@@ -892,20 +965,27 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	else if (opts.computeDeltaL !== false && hf.planes.length && entry?.deltaL !== undefined && reuse) metrics.deltaLnH = entry.deltaL;
 	else if (opts.computeDeltaL !== false && hf.planes.length) {
 		// 竖直段（过孔、电容引线）的部分电感与电容本体 ESL：只算水平电流会把换层的附加电感低估约一半
-		const rv = vias.length ? Math.max(0.05, vias.reduce((s2, v) => s2 + v.drill, 0) / vias.length / 2) * M : 0.15e-3;
 		let esl = 0;
 		for (const c of capCurrent.values()) esl += CAP_ESL * (c / I) ** 2;
 		const lAct = planeInductanceTerm(ctx, hf.planes, pathsAct, I) + verticalInductance(closures, I, rv) + esl;
-		const ideal = buildPlanes(true);
-		const keep = new Set(hf.planes.map((p) => p.label));
-		const idealInputs = ideal.inputs.filter((p) => keep.has(p.label));
-		const resI = solve(ctx, idealInputs, pathsIdeal, { freq: Infinity });
-		iterations += resI.iterations;
-		converged = converged && resI.converged;
-		const lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I) + verticalInductance([...baseClosures, ...idealVert], I, rv);
+		metrics.lActNh = lAct * 1e9;
+		if (opts.stopAfter === 'lact') return partial({ lActNh: lAct * 1e9 });
+		let lIdeal: number;
+		if (opts.idealLnH !== undefined) lIdeal = opts.idealLnH * 1e-9;
+		else {
+			const ideal = buildPlanes(true);
+			const keep = new Set(hf.planes.map((p) => p.label));
+			const idealInputs = ideal.inputs.filter((p) => keep.has(p.label));
+			const resI = solve(ctx, idealInputs, pathsIdeal, { freq: Infinity });
+			iterations += resI.iterations;
+			converged = converged && resI.converged;
+			lIdeal = planeInductanceTerm(ctx, resI.planes, pathsIdeal, I) + verticalInductance([...baseClosures, ...idealVert], I, rv);
+		}
+		metrics.lIdealNh = lIdeal * 1e9;
 		metrics.deltaLnH = (lAct - lIdeal) * 1e9;
 		if (entry) entry.deltaL = metrics.deltaLnH;
 	}
+	if (opts.stopAfter === 'lact') return partial({ lActNh: metrics.lActNh });
 
 	if (metrics.deltaLnH !== undefined && metrics.deltaLnH > 0.01) metrics.emiCm100MHzPerMa = dBuV(cableCmEField(100e6, metrics.deltaLnH * 1e-9, 1e-3));
 
@@ -924,6 +1004,8 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		const ux = (t.x2 - t.x1) / len;
 		const uy = (t.y2 - t.y1) / len;
 		for (const r of refsOf.get(t.layer) ?? []) {
+			// 回流几乎不走的那一层（双平面分流后分到不足四分之一）：它上面的缝和边缘对回流影响很小，不报
+			if (r.fraction < 0.25) continue;
 			const geom = geomOf(board, r.layer.id);
 			const h = Math.abs(r.layer.z - layerById.get(t.layer)!.z);
 			// 跨分割：沿走线中心线按精确铜皮几何找空隙（比网格还窄的缝也算），严重度按回流要绕多远
