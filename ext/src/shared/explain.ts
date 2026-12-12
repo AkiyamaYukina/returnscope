@@ -106,14 +106,28 @@ export const CLASS_TAG: Record<SignalClass, { text: string; tip: string } | null
 	other: null,
 };
 
-/** 判定规则（控制条、详细面板、全板体检共用）：有严重问题或 ΔL ≥ 1.5 nH 为较差，有注意级问题或 ΔL ≥ 0.5 为一般，ΔL ≥ 0.2 为良好；低速信号和电源走线最高只判"一般" */
+/**
+ * ΔL 分档（nH），判定、配色、体检表、说明文字共用。依据示例板（计入过孔竖直段与电容 ESL）：
+ * 完整平面上的对照走线 ≈ 0；走线下方 1 mm 小孔 0.26；同网络换层、旁边补一个地过孔 0.69；
+ * GND↔电源换层、就近补电容后每次约 1.1（电容和两个安装过孔本身的电感，已是常规做法的下限）；
+ * 跨 15 mm 开槽 1.7；换层 5 mm 内没有电容约 3。
+ */
+export const DL_LEVEL = { ok: 0.3, warn: 1, bad: 3 } as const;
+
+/** ΔL 数值的配色档 */
+export function dlClass(dl: number | undefined): 'good' | 'ok' | 'warn' | 'bad' | '' {
+	if (dl === undefined) return '';
+	return dl >= DL_LEVEL.bad ? 'bad' : dl >= DL_LEVEL.warn ? 'warn' : dl >= DL_LEVEL.ok ? 'ok' : 'good';
+}
+
+/** 判定规则（控制条、详细面板、全板体检共用）：有严重问题或 ΔL ≥ 3 nH 为较差，有注意级问题或 ΔL ≥ 1 为一般，ΔL ≥ 0.3 为良好；低速信号和电源走线最高只判"一般" */
 export function levelFrom(r: { ok: boolean; high: number; medium: number; deltaLnH?: number; net?: string }): VerdictLevel {
 	const dl = r.deltaLnH;
 	if (!r.ok) return 'na';
 	let level: VerdictLevel = 'good';
-	if (r.high || (dl !== undefined && dl >= 1.5)) level = 'bad';
-	else if (r.medium || (dl !== undefined && dl >= 0.5)) level = 'warn';
-	else if (dl !== undefined && dl >= 0.2) level = 'ok';
+	if (r.high || (dl !== undefined && dl >= DL_LEVEL.bad)) level = 'bad';
+	else if (r.medium || (dl !== undefined && dl >= DL_LEVEL.warn)) level = 'warn';
+	else if (dl !== undefined && dl >= DL_LEVEL.ok) level = 'ok';
 	if (level === 'bad' && r.net) {
 		const c = signalClass(r.net);
 		if (c === 'slow' || c === 'power') level = 'warn';
@@ -131,9 +145,13 @@ export function verdict(a: NetAnalysis | null): Verdict {
 	const label = VERDICT_LABEL[level];
 	const top = high[0] ?? med[0];
 	const cls = signalClass(a.net);
+	// 没有问题卡、ΔL 主要来自"经电容在地和电源层之间换层"时，直说这是常规做法的代价，免得修完还以为有问题没找到
+	const capHop = new Set(a.refs.flatMap((r) => r.refs.map((x) => x.net))).size > 1 && a.sources.some((s) => s.kind === 'transfer');
 	let summary = top
 		? `${ISSUE_TEXT[top.kind]?.short ?? top.kind}${high.length + med.length > 1 ? `，另有 ${high.length + med.length - 1} 处问题` : ''}`
-		: { good: '回流紧贴在走线正下方，路径最短', ok: '回流基本跟着走线，只有少量绕行', warn: '回流有明显绕行，环路偏大', bad: '回流绕得很远，环路大，容易辐射和串扰', na: '' }[level];
+		: capHop && (level === 'ok' || level === 'warn')
+			? '换层时回流要经去耦电容在地和电源层之间转移，这部分电感省不掉；想更好，可让信号只在两侧都是地的层之间换层'
+			: { good: '回流紧贴在走线正下方，路径最短', ok: '回流基本跟着走线，只有少量绕行', warn: '回流有明显绕行，环路偏大', bad: '回流绕得很远，环路大，容易辐射和串扰', na: '' }[level];
 	if (top && (cls === 'slow' || cls === 'power')) summary += cls === 'slow' ? '（低速信号，影响小）' : '（电源走线，仅供参考）';
 	return { level, label, color: VERDICT_COLOR[level], summary };
 }
@@ -142,7 +160,9 @@ export function verdict(a: NetAnalysis | null): Verdict {
 export const METRIC_HELP = {
 	detour: '回流实际走的路比信号线长出多少。越接近 0 越好。',
 	loop: '信号"去程"和回流"回程"围成的面积。面积越大，越容易向外辐射，也越容易被干扰。',
-	deltaL: '比理想情况（下方是完整铜皮、换层处就近回流）多出来的环路电感。小于 0.2 nH 很好，大于 1 nH 值得改。',
+	deltaL: `比理想情况（下方是完整铜皮、换层处紧挨着就有回流过孔）多出来的环路电感。小于 ${DL_LEVEL.ok} nH 很好，${DL_LEVEL.ok}–${DL_LEVEL.warn} 良好，${DL_LEVEL.warn}–${DL_LEVEL.bad} 一般（地和电源层之间经电容换层，每次约 1 nH），大于 ${DL_LEVEL.bad} 值得改。`,
+	emiCm: '回流路径上多出来的电感 ΔL 会产生压降，它驱动连在板上的线缆（USB、电源线等）形成共模电流向外辐射，实际超标多由它主导。按 100 MHz、每 1 mA 谐波电流、1 m 线缆、3 m 处估算；CISPR 32 B 类限值 40 dBμV/m。只看量级和改前改后的变化。',
+	emiDm: '只算板上信号与回流围成的小环本身的辐射，是下限；连了线缆以后通常远大于它。按 100 MHz、每 1 mA 谐波电流、3 m 处估算。',
 	freq: '数字信号、时钟看"高频"；电源和慢速信号看"直流 / 低频"。频率越高，回流越贴近走线正下方。',
 	plane: '回流走在哪一层铜皮上。内层走线上下各有一层，可以分别查看。',
 };

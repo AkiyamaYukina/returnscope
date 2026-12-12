@@ -11,7 +11,7 @@ import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
 import { FREQS, FREQ_LABEL, KIND_LABEL } from '../shared/viz.ts';
-import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
+import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, dlClass, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -162,8 +162,9 @@ function render(a: NetAnalysis): void {
 	// 指标
 	const m = a.metrics;
 	const dl = m.deltaLnH;
-	const dlCls = dl === undefined ? '' : dl < 0.2 ? 'good' : dl < 1 ? 'warn' : 'bad';
+	const dlCls = dlClass(dl);
 	const emi = m.emi100MHzPerMa;
+	const cm = m.emiCm100MHzPerMa;
 	const v = verdict(a);
 	$('#metrics').innerHTML = `
 		<h3>${esc(a.net)} <small>${fmtFreq(a.freq)}</small></h3>
@@ -172,8 +173,9 @@ function render(a: NetAnalysis): void {
 		<div class="kv"><span title="${esc(METRIC_HELP.loop)}">环路面积</span><b>${m.loopAreaMm2 === undefined ? '—' : `${m.loopAreaMm2.toFixed(2)} mm²`}</b></div>
 		<div class="kv"><span>回流路径 / 信号线长度</span><b>${m.returnPathMm.toFixed(1)} / ${m.traceLengthMm.toFixed(1)} mm</b></div>
 		<div class="kv"><span title="${esc(METRIC_HELP.detour)}">多绕</span><b class="${m.detourMm > 3 ? 'warn' : ''}">${m.detourMm.toFixed(1)} mm</b></div>
-		<div class="kv"><span title="差模辐射估算：每 1 mA 谐波电流、3 m 法、含地面反射；B 类限值 40 dBμV/m（30–230 MHz）">辐射估算（100 MHz，每 mA）</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
-		<p class="note">附加电感 ΔL：和"同样的端点、下方是完整铜皮、换层处就近回流"的理想情况相比多出来的部分，只反映布局本身的问题。鼠标停在各项上有解释。</p>`;
+		<div class="kv"><span title="${esc(METRIC_HELP.emiCm)}">线缆辐射估算</span><b class="${cm !== undefined && cm > 40 ? 'warn' : ''}">${cm === undefined ? (dl === undefined ? '—' : '可忽略') : `${cm.toFixed(1)} dBμV/m`}</b></div>
+		<div class="kv"><span title="${esc(METRIC_HELP.emiDm)}">板上环路辐射（下限）</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
+		<p class="note">附加电感 ΔL：和"同样的端点、下方是完整铜皮、换层处就近回流"的理想情况相比多出来的部分，只反映布局本身的问题。辐射按 100 MHz、每 1 mA 谐波电流、3 m 处估算（线缆按 1 m），B 类限值 40 dBμV/m；接了线缆通常由线缆辐射主导。鼠标停在各项上有解释。</p>`;
 	renderStack(a);
 	// 问题
 	$('#icount').textContent = a.issues.length ? `(${a.issues.length})` : '';
@@ -285,7 +287,7 @@ async function runScan(): Promise<void> {
 	const rows: ScanRow[] = [];
 	const draw = (): void => {
 		const sorted = [...rows].sort((p, q) => (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
-		body.innerHTML = sorted.map((r) => `<tr data-net="${esc(r.net)}"><td>${scanVerdict(r)}</td><td>${esc(r.net)}</td><td class="${(r.deltaLnH ?? 0) > 1 ? 'bad' : (r.deltaLnH ?? 0) > 0.2 ? 'warn' : 'good'}">${r.deltaLnH === undefined ? '—' : r.deltaLnH.toFixed(2)}</td><td>${r.loopAreaMm2?.toFixed(1) ?? '—'}</td><td>${r.detourMm.toFixed(1)}</td><td>${r.high || ''}</td><td>${r.medium || ''}</td><td>${r.low || ''}</td><td class="msg">${esc(r.top ?? '')}</td></tr>`).join('');
+		body.innerHTML = sorted.map((r) => `<tr data-net="${esc(r.net)}"><td>${scanVerdict(r)}</td><td>${esc(r.net)}</td><td class="${dlClass(r.deltaLnH)}">${r.deltaLnH === undefined ? '—' : r.deltaLnH.toFixed(2)}</td><td>${r.loopAreaMm2?.toFixed(1) ?? '—'}</td><td>${r.detourMm.toFixed(1)}</td><td>${r.high || ''}</td><td>${r.medium || ''}</td><td>${r.low || ''}</td><td class="msg">${esc(r.top ?? '')}</td></tr>`).join('');
 		body.querySelectorAll('tr').forEach((tr) => tr.addEventListener('click', () => {
 			$('#scanPanel').classList.add('hidden');
 			selectNet((tr as HTMLElement).dataset.net!);

@@ -7,7 +7,7 @@ import { LAYER_MULTI } from './board.ts';
 import { makeGrid, cellCenter, type Grid } from './grid.ts';
 import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
 import type { DcResult } from './dc.ts';
-import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
+import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, cableCmEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
 import { nearestSet } from './raster.ts';
 import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
 import { buildTopology, type FaceCuts, type Topology } from './topology.ts';
@@ -124,8 +124,10 @@ export interface NetAnalysis {
 		detourMm: number;
 		deltaLnH?: number;
 		loopAreaMm2?: number;
-		/** 每 mA 谐波电流在 100 MHz、3 m 处的估算场强（dBμV/m） */
+		/** 差模辐射估算：板上环路本身，每 mA 谐波电流在 100 MHz、3 m 处（dBμV/m）。只算板上小环，是下限 */
 		emi100MHzPerMa?: number;
+		/** 共模辐射估算：ΔL 上的压降驱动 1 m 线缆，每 mA 谐波电流在 100 MHz、3 m 处（dBμV/m）。ΔL 很小时不给 */
+		emiCm100MHzPerMa?: number;
 		/** 有换层点找不到任何回流通道（板上没有对应的去耦电容 / 过孔） */
 		noReturnPath?: boolean;
 	};
@@ -902,6 +904,8 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		metrics.deltaLnH = (lAct - lIdeal) * 1e9;
 		if (entry) entry.deltaL = metrics.deltaLnH;
 	}
+
+	if (metrics.deltaLnH !== undefined && metrics.deltaLnH > 0.01) metrics.emiCm100MHzPerMa = dBuV(cableCmEField(100e6, metrics.deltaLnH * 1e-9, 1e-3));
 
 	// ---- 8. 走线级问题：跨分割、贴边 ----
 	// 信号自身过孔/通孔焊盘周围的反焊盘是必然存在的空隙，不算跨分割

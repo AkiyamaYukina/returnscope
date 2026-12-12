@@ -7,7 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SolverContext, solve } from '../src/solver.ts';
-import { planeInductanceTerm, verticalInductance, magneticMoment, loopEField, dBuV, cispr32ClassB3m } from '../src/metrics.ts';
+import { planeInductanceTerm, verticalInductance, magneticMoment, loopEField, cableCmEField, dBuV, cispr32ClassB3m } from '../src/metrics.ts';
 import { makeGrid, cellAt } from '../src/grid.ts';
 import { microstripScene, slotMask, splitToEdgeMask, MM } from './fixtures.ts';
 
@@ -60,6 +60,13 @@ test('实心平面微带的等效环路面积 ≈ 长 × 高，辐射估算量�
 	console.log(`  |m|/I = ${(area * 1e6).toFixed(4)} mm²（长×高 ${(ideal * 1e6).toFixed(4)} mm²）；1 mA @100MHz 3m 估算 ${e100.toFixed(1)} dBμV/m（B 类限值 ${cispr32ClassB3m(100e6)}）`);
 	assert.ok(Math.abs(area / ideal - 1) < 0.1, '等效环路面积应接近 长×高');
 	assert.ok(e100 < 40, '理想微带 1 mA 应远低于限值');
+	// 共模估算：ΔL 上的压降驱动 1 m 线缆。1 nH、1 mA、100 MHz：V = 0.628 mV，I_cm = 4.19 μA，E = 176 μV/m ≈ 44.9 dBμV/m
+	const cm1 = dBuV(cableCmEField(100e6, 1e-9, 1e-3));
+	const cm2 = dBuV(cableCmEField(100e6, 2e-9, 1e-3));
+	console.log(`  共模估算（1 m 线缆）：ΔL 1 nH → ${cm1.toFixed(1)} dBμV/m，2 nH → ${cm2.toFixed(1)}；同样 1 mA 的差模只有 ${e100.toFixed(1)}`);
+	assert.ok(Math.abs(cm1 - 44.9) < 0.1);
+	assert.ok(Math.abs(cm2 - cm1 - 6.02) < 0.01, 'ΔL 加倍 +6 dB');
+	assert.ok(cm1 > e100 + 20, '接了线缆以后共模远大于差模');
 });
 
 test('平行板腔内两过孔：水平平面电流 + 竖直过孔段 vs 解析 (μ0·t/π)·acosh(s/2r)', () => {

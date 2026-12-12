@@ -250,6 +250,16 @@ export function loopEField(freq: number, mAbs: number, r = 3): number {
 
 export const dBuV = (vPerM: number): number => 20 * Math.log10(vPerM * 1e6);
 
+/**
+ * 共模辐射估算（V/m）：回流路径上的附加电感 ΔL 产生压降 V = 2πf·ΔL·I（"地弹"），它驱动连在板上的线缆，
+ * 共模电流 I_cm = V / Z_cm 从线缆辐射：E ≈ 1.26e-6·f·ℓ·I_cm / r（Ott，短单极子天线）。
+ * 默认线缆 1 m、共模阻抗 150 Ω、3 m 法。实际超标多由它主导；只看量级和改前改后的变化。
+ */
+export function cableCmEField(freq: number, deltaL: number, current: number, cableLen = 1, r = 3, zcm = 150): number {
+	const icm = (2 * Math.PI * freq * deltaL * current) / zcm;
+	return (1.26e-6 * freq * cableLen * icm) / r;
+}
+
 /** CISPR 32 B 类 3 m 辐射限值（dBμV/m），30 MHz–1 GHz 准峰值、1–6 GHz 平均值 */
 export function cispr32ClassB3m(freq: number): number | null {
 	if (freq < 30e6) return null;
