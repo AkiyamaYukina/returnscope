@@ -98,6 +98,7 @@ test('换层处完全没有回流通道：不当成理想的原位转移，ΔL �
 	console.log(`  无电容：${fmt(r)}；警告：${r.warnings.filter((w) => !w.startsWith('网格')).join('；')}`);
 	assert.equal(r.metrics.noReturnPath, true);
 	assert.equal(r.metrics.deltaLnH, undefined, '没有转移通路时附加电感视为无穷大，不能给出（以前会退化成理想值 ≈0）');
+	assert.equal(r.metrics.loopAreaMm2, undefined, '环路面积同样按原位转移算，偏小，不给');
 	assert.ok(r.issues.some((i) => i.kind === 'no-return-via' && i.severity === 'high'));
 });
 
@@ -158,4 +159,21 @@ test('窄槽：比网格还窄的 0.2 mm 开槽也算跨分割，严重度按回
 	console.log(`  1 mm 小孔：绕行 ${c?.detourMm?.toFixed(2)} mm，${c?.severity}；ΔL ${small.metrics.deltaLnH?.toFixed(3)} nH`);
 	assert.ok(c && c.severity === 'low', '小孔应为轻微');
 	assert.ok(Math.abs(c.detourMm! - 1) < 0.05);
+});
+
+test('环路面积：与原点无关，随网格稳定，对照走线 ≈ 走线长 × 介质厚', () => {
+	// 以前竖直段落在精确位置、平面电流从吸附后的单元中心注入，系统不闭合，原点移 20 mm 面积能从 4.75 变到 7.65 mm²；
+	// 走线又按精确位置计，而回流跟着网格离散后的走线走，错开半格 × 26 mm 长，面积随网格在 4.8–8.5 mm² 间跳
+	for (const net of ['GOOD', 'DATA']) {
+		const areas = [96, 128, 256].map((n) => analyzeNet(demoBoard(), net, { maxNodes: n, computeDeltaL: false }).metrics.loopAreaMm2!);
+		const moved = [[0, 0], [20, 0], [-20, 20], [100, 100]].map(([dx, dy]) => analyzeNet(demoBoard(), net, { computeDeltaL: false, momentOrigin: [20 + dx, 15 + dy] }).metrics.loopAreaMm2!);
+		const spread = (Math.max(...areas) - Math.min(...areas)) / Math.min(...areas);
+		console.log(`  ${net}：96/128/256 节点 ${areas.map((a) => a.toFixed(2)).join(' / ')} mm²（差 ${(spread * 100).toFixed(1)}%）；原点平移后 ${moved.map((a) => a.toFixed(3)).join(' / ')}`);
+		assert.ok(spread < 0.05, '三种网格下相差应 <5%');
+		for (const a of moved) assert.ok(Math.abs(a / moved[0] - 1) < 1e-6, '与原点无关');
+	}
+	const good = analyzeNet(demoBoard(), 'GOOD');
+	const st = demoBoard().stackup.copper;
+	const h = Math.abs(st[0].z - st[1].z);
+	assert.ok(Math.abs(good.metrics.loopAreaMm2! / (26 * h) - 1) < 0.1, `GOOD 应 ≈ 26 mm × ${h.toFixed(3)} mm`);
 });

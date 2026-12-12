@@ -4,7 +4,7 @@
  */
 import type { BoardModel, CopperLayer, Pad, Region, Track } from './board.ts';
 import { LAYER_MULTI } from './board.ts';
-import { makeGrid, type Grid } from './grid.ts';
+import { makeGrid, cellCenter, type Grid } from './grid.ts';
 import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
 import type { DcResult } from './dc.ts';
 import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
@@ -42,6 +42,8 @@ export interface AnalyzeOptions {
 	cache?: Map<string, unknown>;
 	/** 指定计算区域 [x0,y0,x1,y1]（mm），不再自动确定；用于验证自动区域是否截掉了回流 */
 	window?: [number, number, number, number];
+	/** 指定求偶极矩（环路面积）的原点（mm）；电流系统闭合时结果与原点无关，用于验证 */
+	momentOrigin?: [number, number];
 }
 
 interface CacheEntry {
@@ -848,9 +850,21 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	});
 	const baseClosures = [...closures];
 	closures.push(...transferSegs);
-	const cx = ((bb[0] + bb[2]) / 2) * M;
-	const cy = ((bb[1] + bb[3]) / 2) * M;
-	const mvec = magneticMoment(grid, hf.planes, [...pathsAct, ...capPaths], closures, cx, cy);
+	// 平面电流从吸附后的单元中心注入，竖直段却落在过孔/焊盘的精确位置：补上两者之间的水平连接段，
+	// 电流系统才闭合，偶极矩（环路面积）才与原点无关（以前原点移 20 mm，环路面积能从 4.75 变到 7.65 mm²）
+	const connectors: Segment3[] = [];
+	for (const inp of inputs) {
+		const pl = planeIds.find((id) => layerById.get(id)!.name === inp.label)!;
+		const list = sourcesMm.get(pl)!;
+		inp.sources.forEach((src, k) => {
+			const [xc, yc] = cellCenter(grid, src.cell);
+			const p = list[k];
+			if (Math.hypot(xc - p.x * M, yc - p.y * M) > 1e-12) connectors.push({ x1: p.x * M, y1: p.y * M, z1: inp.z, x2: xc, y2: yc, z2: inp.z, current: src.current });
+		});
+	}
+	const cx = (opts.momentOrigin ? opts.momentOrigin[0] : (bb[0] + bb[2]) / 2) * M;
+	const cy = (opts.momentOrigin ? opts.momentOrigin[1] : (bb[1] + bb[3]) / 2) * M;
+	const mvec = magneticMoment(grid, hf.planes, [...pathsAct, ...capPaths], [...closures, ...connectors], cx, cy, true);
 	metrics.loopAreaMm2 = Math.hypot(...mvec) / Math.abs(I) / (M * M);
 	metrics.emi100MHzPerMa = dBuV(loopEField(100e6, (metrics.loopAreaMm2 * M * M) * 1e-3));
 	// 有参考平面被剔除（注入点附近没有铜皮，或源/受端落在互不相连的铜块上）时，真实回流经电容或其他层绕行，
@@ -861,6 +875,9 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		warnings.push('换层处找不到任何回流通道（板上没有对应的去耦电容或过孔），附加电感无法给出');
 		metrics.noReturnPath = true;
 		metrics.deltaLnH = undefined;
+		// 模型里只能按原位转移注入，环路面积会偏小，同样不给
+		metrics.loopAreaMm2 = undefined;
+		metrics.emi100MHzPerMa = undefined;
 	}
 	else if (dropped) {
 		warnings.push('有参考平面上的回流不连通，ΔL 与环路面积不可比，未给出数值');

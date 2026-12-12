@@ -7,7 +7,7 @@
  *  - 差模辐射估算与 CISPR 32 B 类限值
  */
 import type { Grid } from './grid.ts';
-import { rasterizeFilament } from './grid.ts';
+import { rasterizeFilament, cellAt, cellCenter } from './grid.ts';
 import { MU0, type SolverContext, type PlaneSolution, type CurrentPath } from './solver.ts';
 
 export interface CellField {
@@ -68,23 +68,53 @@ export interface Segment3 {
 }
 
 /**
- * 闭合电流系统的磁偶极矩 m = ½∮ r × I dl（A·m²）。
- * planes 取实部（高频极限下解为实数）；closures 为走线、竖直过孔、引脚连接等其余电流元。
- * 以 (ox, oy) 为原点以减小非闭合误差的影响。
+ * 闭合电流系统的磁偶极矩 m = ½∮ r × I dl（A·m²），系统闭合时与原点 (ox, oy) 无关。
+ * planes 取实部（高频极限下解为实数）；closures 为竖直过孔、连接段等其余电流元。
+ * rasterPaths：走线按求解器看到的网格离散位置计（电流落在单元行/列中心），两端补"精确端点 ↔ 单元中心"连接段。
+ * 回流是跟着离散后的走线走的；走线若按精确位置计，两者最多错开半格，乘上走线长度就是一块假的投影面积。
  */
 export function magneticMoment(
 	g: Grid,
-	planes: PlaneSolution[],
-	paths: CurrentPath[],
-	closures: Segment3[],
+	planesIn: Array<Pick<PlaneSolution, 'z' | 'fxr' | 'fyr'>>,
+	pathsIn: CurrentPath[],
+	closuresIn: Segment3[],
 	ox: number,
 	oy: number,
+	rasterPaths = false,
 ): [number, number, number] {
 	const { nx, ny, d, x0, y0 } = g;
 	const C = nx - 1;
 	let mx = 0;
 	let my = 0;
 	let mz = 0;
+	const planes = [...planesIn];
+	let paths = pathsIn;
+	const closures = [...closuresIn];
+	if (rasterPaths) {
+		const byZ = new Map<number, { z: number; fxr: Float64Array; fyr: Float64Array }>();
+		for (const p of pathsIn) {
+			const n = p.points.length;
+			if (n < 4) continue;
+			let e = byZ.get(p.z);
+			if (!e) {
+				e = { z: p.z, fxr: new Float64Array(nx * (ny - 1)), fyr: new Float64Array(C * ny) };
+				byZ.set(p.z, e);
+			}
+			rasterizeFilament(g, p.points, p.current, e.fxr, e.fyr);
+			const a = cellAt(g, p.points[0], p.points[1]);
+			const b = cellAt(g, p.points[n - 2], p.points[n - 1]);
+			if (a >= 0) {
+				const [xc, yc] = cellCenter(g, a);
+				closures.push({ x1: p.points[0], y1: p.points[1], z1: p.z, x2: xc, y2: yc, z2: p.z, current: p.current });
+			}
+			if (b >= 0) {
+				const [xc, yc] = cellCenter(g, b);
+				closures.push({ x1: xc, y1: yc, z1: p.z, x2: p.points[n - 2], y2: p.points[n - 1], z2: p.z, current: p.current });
+			}
+		}
+		planes.push(...byZ.values());
+		paths = [];
+	}
 	for (const p of planes) {
 		const z = p.z;
 		// x 边：位于 (x_i, y_j + d/2)，电流元 F·d·x̂
