@@ -18,6 +18,22 @@ jobs:
         run: node tools/fetch-samples.mjs
         continue-on-error: true
       - run: npm test
+  fasthenry:
+    name: 与 FastHenry 对照（附加电感 ΔL）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 从源码编译 FastHenry 3.0（MIT 原版，FastFieldSolvers 维护的 64 位移植）
+        run: |
+          git clone --depth 1 https://github.com/ediloren/FastHenry2 "$RUNNER_TEMP/fh"
+          cd "$RUNNER_TEMP/fh" && bash config x64 && make fasthenry CFLAGS="-O2 -DFOUR -m64 -std=gnu89 -w"
+      - name: 同一几何下对照 ΔL（相差超过 5% 则失败）
+        run: |
+          echo '### 附加电感 ΔL：本工具 vs FastHenry' >> "$GITHUB_STEP_SUMMARY"
+          node tools/fasthenry/compare.ts --fasthenry "$RUNNER_TEMP/fh/bin/fasthenry" -n 63 --check 5 | tee -a "$GITHUB_STEP_SUMMARY"
   demo:
     name: 回流体检 Action 演示（示例工程）
     runs-on: ubuntu-latest
