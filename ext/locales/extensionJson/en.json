@@ -1,3 +1,8 @@
 {
-	"About...": "About..."
+	"回流透视": "ReturnScope",
+	"画布叠加显示（OSD）开/关": "Canvas overlay (OSD) on/off",
+	"打开回流透视面板": "Open ReturnScope panel",
+	"全板回流扫描": "Scan whole board",
+	"回流实验室（示例板）": "Return-path lab (demo board)",
+	"关于": "About"
 }

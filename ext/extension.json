@@ -6,12 +6,12 @@
 	"version": "0.4.0",
 	"publisher": "AkiyamaYukina",
 	"engines": {
-		"eda": "^3.2.0"
+		"eda": ">=3.2.0"
 	},
 	"license": "Apache-2.0",
 	"repository": {
-		"type": "extension-store",
-		"url": ""
+		"type": "github",
+		"url": "https://github.com/AkiyamaYukina/returnscope"
 	},
 	"categories": "PCB",
 	"keywords": [
@@ -23,10 +23,11 @@
 		"参考平面"
 	],
 	"images": {
-		"logo": "./images/logo.png"
+		"logo": "./images/logo.png",
+		"banner": "./images/banner.jpg"
 	},
-	"homepage": "",
-	"bugs": "",
+	"homepage": "https://github.com/AkiyamaYukina/returnscope",
+	"bugs": "https://github.com/AkiyamaYukina/returnscope/issues",
 	"activationEvents": {},
 	"entry": "./dist/index",
 	"dependentExtensions": {},

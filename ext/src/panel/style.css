@@ -2,7 +2,8 @@
 html, body { margin: 0; height: 100%; background: #0d1117; color: #d5dde6; font: 13px/1.45 system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
 .app { display: flex; flex-direction: column; height: 100vh; }
 header { display: flex; align-items: center; gap: 10px; padding: 7px 10px; background: #161b22; border-bottom: 1px solid #262e38; flex-wrap: wrap; }
-.brand { display: flex; align-items: baseline; gap: 6px; margin-right: 6px; }
+.brand { display: flex; align-items: center; gap: 6px; margin-right: 6px; }
+.brand .mark { width: 20px; height: 20px; flex: none; display: block; }
 .brand b { font-size: 15px; color: #fff; letter-spacing: 1px; }
 .brand span { color: #7d8b99; font-size: 11px; }
 .ctl { display: flex; align-items: center; gap: 5px; color: #9aa7b4; }

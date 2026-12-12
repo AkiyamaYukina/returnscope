@@ -8,7 +8,7 @@
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { FixReport, ScanRow } from '../panel/engine-core.ts';
-import { FREQ_LABEL, SEV_COLOR, osdColor } from '../shared/viz.ts';
+import { FREQ_LABEL, SEV_COLOR, logoMark, osdColor } from '../shared/viz.ts';
 import { CLASS_TAG, ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, esc, levelFrom, signalClass, verdict, type SignalClass, type VerdictLevel } from '../shared/explain.ts';
 
 /** overlay：画布正上方的叠加层（默认）；color：文档层彩色热力图图片；bands：装配层单色等值区域 */
@@ -88,7 +88,7 @@ const CSS = `
 .rs-box button:hover,.rs-box select:hover{border-color:#4cc2ff}
 .rs-box button:disabled{opacity:.55;cursor:default}
 .rs-box .rs-head{display:flex;align-items:center;gap:7px;padding:8px 10px 7px 12px;cursor:move;background:linear-gradient(180deg,#18202a,#141a21);border-bottom:1px solid #232c37}
-.rs-box .rs-logo{width:10px;height:10px;border-radius:50%;flex:none;background:conic-gradient(#4cc2ff,#2ecc71,#f5d33b,#ff9f43,#4cc2ff);box-shadow:0 0 8px rgba(76,194,255,.6)}
+.rs-box .rs-logo{width:18px;height:18px;flex:none;display:block}
 .rs-box .rs-brand{font-weight:700;color:#fff;letter-spacing:.5px;white-space:nowrap;flex:none}
 .rs-box .rs-net{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0f2a18;border:1px solid #1f4d2c;border-radius:5px;padding:0 6px;max-width:170px;min-width:40px!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
 .rs-box .rs-net.rs-empty{color:#8b98a5;background:transparent;border-color:transparent;font-family:inherit}
@@ -210,7 +210,7 @@ const SEV_BG = { high: 'rgba(255,71,87,.18)', medium: 'rgba(255,165,2,.18)', low
 const POS_KEY = 'returnscope.hudPos';
 
 const TEMPLATE = `
-<div class="rs-head"><span class="rs-logo"></span><span class="rs-brand">回流透视</span><span class="rs-net rs-empty" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
+<div class="rs-head">${logoMark('rs-logo', '-hud')}<span class="rs-brand">回流透视</span><span class="rs-net rs-empty" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
 	<button class="rs-ico rs-txt" data-k="board" title="全板体检：把整块板的网络都算一遍，问题点标在画布上，最差的排在前面">体检</button><button class="rs-ico" data-k="help" title="怎么看这张图">?</button><button class="rs-ico" data-k="gear" title="显示设置">⚙</button><button class="rs-ico" data-k="panel" title="打开详细面板：大图、层叠截面、扫频">⤢</button><button class="rs-ico" data-k="close" title="关闭回流透视">✕</button></div>
 <div class="rs-body">
 <div class="rs-verdict"><span class="rs-pill" data-k="pill">—</span><span class="rs-cls" data-k="cls" hidden></span><span class="rs-sum" data-k="sum"></span><span class="rs-grow"></span><span class="rs-prev" data-k="prevTag" title="正在预览补上建议元件之后的结果" hidden>预览修复后</span></div>

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 回流透视 ReturnScope 图标：白色走线，正下方的回流（与画布叠加同一色标：青 → 绿 → 黄 → 橙 → 白热），虚线是回流方向 -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1d2836"/>
+      <stop offset="1" stop-color="#0a0e14"/>
+    </linearGradient>
+    <radialGradient id="heat" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fffdf2"/>
+      <stop offset="0.16" stop-color="#ffe36b"/>
+      <stop offset="0.36" stop-color="#ff9a3c"/>
+      <stop offset="0.58" stop-color="#3fd17a" stop-opacity="0.95"/>
+      <stop offset="0.8" stop-color="#22b8c9" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#22b8c9" stop-opacity="0"/>
+    </radialGradient>
+    <clipPath id="tile"><rect x="40" y="40" width="944" height="944" rx="216"/></clipPath>
+  </defs>
+  <rect x="40" y="40" width="944" height="944" rx="216" fill="url(#bg)"/>
+  <g clip-path="url(#tile)">
+    <ellipse cx="512" cy="512" rx="470" ry="270" fill="url(#heat)"/>
+  </g>
+  <g fill="none" stroke="#ffffff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M748 378 C 640 342, 384 342, 286 378" stroke-dasharray="52 38"/>
+    <path d="M748 646 C 640 682, 384 682, 286 646" stroke-dasharray="52 38"/>
+    <path d="M336 336 L 268 382 L 330 432"/>
+    <path d="M330 592 L 268 642 L 336 688"/>
+  </g>
+  <line x1="200" y1="512" x2="824" y2="512" stroke="#0a0e14" stroke-width="84" stroke-linecap="round" opacity="0.14"/>
+  <line x1="200" y1="512" x2="824" y2="512" stroke="#ffffff" stroke-width="64" stroke-linecap="round"/>
+  <circle cx="200" cy="512" r="70" fill="#0a0e14"/>
+  <circle cx="200" cy="512" r="70" fill="none" stroke="#7fe3ff" stroke-width="28"/>
+  <circle cx="824" cy="512" r="70" fill="#0a0e14"/>
+  <circle cx="824" cy="512" r="70" fill="none" stroke="#7fe3ff" stroke-width="28"/>
+</svg>

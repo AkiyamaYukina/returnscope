@@ -2,10 +2,10 @@
 	"name": "returnscope-ext",
 	"type": "module",
 	"version": "1.6.32",
-	"description": "回流透视 ReturnScope 嘉立创EDA 扩展",
-	"author": "JLCEDA <support@lceda.cn>",
+	"description": "回流透视 ReturnScope：PCB 回流电流实时仿真（嘉立创EDA 专业版扩展）",
+	"author": "AkiyamaYukina",
 	"license": "Apache-2.0",
-	"homepage": "https://pro.lceda.cn/",
+	"homepage": "https://github.com/AkiyamaYukina/returnscope",
 	"engines": {
 		"node": ">=20.17.0"
 	},

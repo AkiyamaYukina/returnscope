@@ -4,6 +4,12 @@
  */
 import type { NetAnalysis } from '../../../core/src/analyze.ts';
 
+/** 品牌标记：插件图标（ext/images/logo.svg）的简化版，小尺寸下去掉流线；idSuffix 区分同一页面里的多个实例 */
+export function logoMark(cls: string, idSuffix = ''): string {
+	const id = `rs-mk${idSuffix}`;
+	return `<svg class="${cls}" viewBox="0 0 1024 1024" aria-hidden="true"><defs><radialGradient id="${id}" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#fffdf2"/><stop offset=".16" stop-color="#ffe36b"/><stop offset=".36" stop-color="#ff9a3c"/><stop offset=".58" stop-color="#3fd17a" stop-opacity=".95"/><stop offset=".8" stop-color="#22b8c9" stop-opacity=".5"/><stop offset="1" stop-color="#22b8c9" stop-opacity="0"/></radialGradient></defs><rect x="40" y="40" width="944" height="944" rx="216" fill="#141c26"/><ellipse cx="512" cy="512" rx="470" ry="300" fill="url(#${id})"/><line x1="220" y1="512" x2="804" y2="512" stroke="#fff" stroke-width="90" stroke-linecap="round"/><circle cx="220" cy="512" r="90" fill="#0a0e14" stroke="#7fe3ff" stroke-width="40"/><circle cx="804" cy="512" r="90" fill="#0a0e14" stroke="#7fe3ff" stroke-width="40"/></svg>`;
+}
+
 /** 色标跨越的数量级 */
 export const DECADES = 3;
 

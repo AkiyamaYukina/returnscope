@@ -10,7 +10,7 @@ import { demoBoard } from '../../../core/src/demo.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
-import { FREQS, FREQ_LABEL, osdColor } from '../shared/viz.ts';
+import { FREQS, FREQ_LABEL, logoMark, osdColor } from '../shared/viz.ts';
 import { ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, dlClass, esc, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
@@ -45,7 +45,7 @@ function buildDom(): void {
 	document.body.innerHTML = `
 <div class="app">
 	<header>
-		<div class="brand"><b>回流透视</b><span>ReturnScope</span></div>
+		<div class="brand">${logoMark('mark')}<b>回流透视</b><span>ReturnScope</span></div>
 		<label class="ctl">网络 <select id="net"></select></label>
 		<label class="ctl chk"><input type="checkbox" id="follow" checked> 跟随选中</label>
 		<label class="ctl freq">频率 <input type="range" id="freq" min="0" max="${FREQS.length - 1}" step="1" value="${FREQS.length - 1}"><b id="freqLabel">高频极限</b></label>

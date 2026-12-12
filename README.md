@@ -1,4 +1,4 @@
-# 回流透视 ReturnScope
+# <img src="ext/images/logo.png" width="40" align="top" alt=""> 回流透视 ReturnScope
 
 **#嘉立创EDA AI生态热身赛** · 工具生态赛道 · 嘉立创EDA 专业版扩展
 

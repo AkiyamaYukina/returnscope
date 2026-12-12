@@ -19,3 +19,5 @@ debug.log
 /scripts/
 /iframe/*.map
 /test/
+/images/*.svg
+/images/*.html
