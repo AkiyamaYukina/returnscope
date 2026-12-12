@@ -238,7 +238,7 @@ FastHenry（MIT 的三维准静态电感提取器，常被当作参考解）算�
 
 ```bash
 node tools/fasthenry/build-msvc.mjs <FastHenry2 源码目录>      # Windows + Visual Studio，生成 tools/fasthenry/fasthenry.exe
-# Linux：bash config x64 && make fasthenry CFLAGS="-O2 -DFOUR -m64 -std=gnu89 -w"
+# Linux：bash config x64 && make fasthenry CFLAGS="-O2 -DFOUR -m64 -std=gnu89 -fcommon -w"
 node tools/fasthenry/compare.ts --fasthenry tools/fasthenry/fasthenry.exe -n 127
 ```
 
