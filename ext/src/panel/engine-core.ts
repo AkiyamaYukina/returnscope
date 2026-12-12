@@ -1,7 +1,9 @@
 /**
  * 计算协议（Worker 内与主线程回退共用）。
- *  setBoard → 缓存板模型并返回网络列表；analyze → 单网络分析；scan → 全板扫描（带进度）；
- *  optimize → 修复建议（补电容/缝合过孔并复算 ΔL），附带修复后的分析结果供预览
+ *  setBoard → 缓存板模型并返回网络列表；analyze → 单网络分析；scanOne → 全板体检的一行（一个网络）；
+ *  optimize → 修复建议（补电容/缝合过孔并复算 ΔL），附带修复后的分析结果供预览。
+ * 全板体检由调用方逐网络发 scanOne：Worker 按顺序处理消息，整板一次性算完会把它占住几十秒，
+ * 期间点别的网络要排队等；逐网络发则最多等一个网络，也能随时停下。
  */
 import { analyzeNet, listSignalNets, type AnalyzeOptions, type IssueKind, type NetAnalysis } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
@@ -31,19 +33,37 @@ export interface ScanRow {
 	/** 问题位置（全板体检时标在画布上） */
 	spots?: Array<{ kind: IssueKind; severity: 'high' | 'medium' | 'low'; x: number; y: number }>;
 	ms: number;
+	/** 已用详细分析（与控制条同一精度）的结果覆盖过；体检本身用较粗的网格 */
+	precise?: boolean;
+}
+
+/** 一个网络的体检结果 */
+export function scanRowOf(net: string, r: NetAnalysis, ms: number): ScanRow {
+	return {
+		net,
+		ok: r.ok,
+		deltaLnH: r.metrics.deltaLnH,
+		loopAreaMm2: r.metrics.loopAreaMm2,
+		detourMm: r.metrics.detourMm,
+		high: r.issues.filter((i) => i.severity === 'high').length,
+		medium: r.issues.filter((i) => i.severity === 'medium').length,
+		low: r.issues.filter((i) => i.severity === 'low').length,
+		top: r.issues[0]?.message ?? r.warnings.find((w) => !w.startsWith('网格')),
+		spots: r.issues.map((i) => ({ kind: i.kind, severity: i.severity, x: i.x, y: i.y })),
+		ms,
+	};
 }
 
 export type Request =
 	| { type: 'setBoard'; id: number; board: BoardModel }
 	| { type: 'analyze'; id: number; net: string; opts: AnalyzeOptions }
-	| { type: 'scan'; id: number; nets?: string[]; opts: AnalyzeOptions }
+	| { type: 'scanOne'; id: number; net: string; opts: AnalyzeOptions }
 	| { type: 'optimize'; id: number; net: string; opts: OptimizeOptions };
 
 export type Reply =
 	| { type: 'ok'; id: number; nets: string[] }
 	| { type: 'result'; id: number; result: NetAnalysis }
-	| { type: 'progress'; id: number; done: number; total: number; net: string; row?: ScanRow }
-	| { type: 'scanResult'; id: number; rows: ScanRow[] }
+	| { type: 'scanRow'; id: number; row: ScanRow }
 	| { type: 'fixResult'; id: number; report: FixReport }
 	| { type: 'error'; id: number; message: string };
 
@@ -59,7 +79,7 @@ export function transferablesOf(r: NetAnalysis): ArrayBuffer[] {
 	return [...new Set(out)];
 }
 
-export async function handle(m: Request, post: (r: Reply, transfer?: ArrayBuffer[]) => void, yieldFn?: () => Promise<void>): Promise<void> {
+export async function handle(m: Request, post: (r: Reply, transfer?: ArrayBuffer[]) => void): Promise<void> {
 	try {
 		if (m.type === 'setBoard') {
 			board = m.board;
@@ -80,37 +100,17 @@ export async function handle(m: Request, post: (r: Reply, transfer?: ArrayBuffer
 			const report: FixReport = { net: m.net, before: r.before, after: r.after, fixes: r.fixes, skipped: r.skipped, analysis, ms: r.ms };
 			post({ type: 'fixResult', id: m.id, report }, transferablesOf(analysis));
 		}
-		else if (m.type === 'scan') {
+		else if (m.type === 'scanOne') {
 			if (!board) throw new Error('尚未载入板子');
-			const nets = m.nets ?? listSignalNets(board);
-			const rows: ScanRow[] = [];
-			for (let k = 0; k < nets.length; k++) {
-				const t0 = Date.now();
-				let row: ScanRow;
-				try {
-					const r = analyzeNet(board, nets[k], m.opts);
-					row = {
-						net: nets[k],
-						ok: r.ok,
-						deltaLnH: r.metrics.deltaLnH,
-						loopAreaMm2: r.metrics.loopAreaMm2,
-						detourMm: r.metrics.detourMm,
-						high: r.issues.filter((i) => i.severity === 'high').length,
-						medium: r.issues.filter((i) => i.severity === 'medium').length,
-						low: r.issues.filter((i) => i.severity === 'low').length,
-						top: r.issues[0]?.message ?? r.warnings[0],
-						spots: r.issues.map((i) => ({ kind: i.kind, severity: i.severity, x: i.x, y: i.y })),
-						ms: Date.now() - t0,
-					};
-				}
-				catch (e) {
-					row = { net: nets[k], ok: false, detourMm: 0, high: 0, medium: 0, low: 0, top: `分析失败：${(e as Error).message}`, ms: Date.now() - t0 };
-				}
-				rows.push(row);
-				post({ type: 'progress', id: m.id, done: k + 1, total: nets.length, net: nets[k], row });
-				if (yieldFn) await yieldFn();
+			const t0 = Date.now();
+			let row: ScanRow;
+			try {
+				row = scanRowOf(m.net, analyzeNet(board, m.net, m.opts), Date.now() - t0);
 			}
-			post({ type: 'scanResult', id: m.id, rows });
+			catch (e) {
+				row = { net: m.net, ok: false, detourMm: 0, high: 0, medium: 0, low: 0, top: `分析失败：${(e as Error).message}`, ms: Date.now() - t0 };
+			}
+			post({ type: 'scanRow', id: m.id, row });
 		}
 	}
 	catch (e) {

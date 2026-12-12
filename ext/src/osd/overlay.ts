@@ -102,6 +102,11 @@ export class Overlay {
 		return this.running && this.view.alive;
 	}
 
+	/** 挂在哪个 PCB 页面上（换了标签页时控制器据此重新挂接） */
+	get frame(): HTMLIFrameElement {
+		return this.view.frame;
+	}
+
 	set(a: NetAnalysis | null, plane: number): void {
 		this.a = a;
 		this.plane = plane;
@@ -194,6 +199,9 @@ export class Overlay {
 				this.dirty = false;
 				this.draw(xf, t);
 			}
+		}
+		catch {
+			// 画布在这一帧里被销毁等：这一帧不画，下一帧再试（alive 为假时控制器会重新挂接）
 		}
 		finally {
 			this.busy = false;

@@ -1,12 +1,15 @@
 /**
  * OSD 控制条（面向新手）：一句话结论 → 问题卡片（为什么 / 怎么改）→ 自动找修复位置；
- * 显示方式、频率、参考层、透明度等收进"⚙ 显示设置"，"？"里是图例和回流的简明教学。可拖动。
+ * 显示方式、频率、参考层、透明度等收进"⚙ 显示设置"，"？"里是图例和回流的简明教学。
  * 回流图形见 overlay.ts / image.ts / native.ts，说明文字见 shared/explain.ts。
+ *
+ * 挂在宿主页面里，用 Shadow DOM 隔离宿主的全局样式（宿主把按钮强制成最小 72 px 宽、复选框透明、滚动条浅色）。
+ * 拖动用指针捕获（拖过 PCB 画布所在的 iframe 也不丢），限制在视口内，位置记在本地。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { FixReport, ScanRow } from '../panel/engine-core.ts';
 import { FREQ_LABEL, SEV_COLOR, osdColor } from '../shared/viz.ts';
-import { CLASS_TAG, ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, levelFrom, signalClass, verdict, type SignalClass, type VerdictLevel } from '../shared/explain.ts';
+import { CLASS_TAG, ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, esc, levelFrom, signalClass, verdict, type SignalClass, type VerdictLevel } from '../shared/explain.ts';
 
 /** overlay：画布正上方的叠加层（默认）；color：文档层彩色热力图图片；bands：装配层单色等值区域 */
 export type OsdMode = 'overlay' | 'color' | 'bands';
@@ -24,7 +27,12 @@ export interface HudState {
 	/** 画布上是否显示图例 */
 	legend: boolean;
 	busy: boolean;
+	/** 当前网络的提示或错误 */
 	message: string;
+	/** 系统状态提示（叠加层连不上、切换失败等），与网络无关 */
+	notice: string;
+	/** 读板时的提示（叠层按预设、某些图元读不到等），直到下次读板前一直显示 */
+	boardWarn: string;
 	/** 绘制统计（图形数、耗时） */
 	drawInfo: string;
 	/** 修复建议：当前网络有换层类问题时可用 */
@@ -35,13 +43,15 @@ export interface HudState {
 
 export interface HudCallbacks {
 	onFreq: (idx: number) => void;
-	onTransparency: (v: number) => void;
+	/** commit=false：拖动中；true：松手 */
+	onTransparency: (v: number, commit: boolean) => void;
 	onMode: (m: OsdMode) => void;
 	onAnimate: (on: boolean) => void;
 	onLegend: (on: boolean) => void;
 	onFix: () => void;
 	onFixPreview: (on: boolean) => void;
 	onScan: () => void;
+	onScanStop: () => void;
 	onScanPick: (net: string) => void;
 	onSpots: (on: boolean) => void;
 	onPlane: (idx: number) => void;
@@ -61,112 +71,124 @@ function heatGradient(): string {
 }
 
 const CSS = `
-#returnscope-hud{position:fixed;z-index:6;width:408px;background:rgba(15,19,25,.95);color:#d7dee7;border:1px solid #2b3440;border-radius:12px;
+.rs-box{position:relative;width:408px;max-height:calc(100vh - 16px);display:flex;flex-direction:column;color-scheme:dark;background:rgba(15,19,25,.95);color:#d7dee7;border:1px solid #2b3440;border-radius:12px;
  font:12.5px/1.55 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;box-shadow:0 10px 32px rgba(0,0,0,.5);user-select:none;overflow:hidden}
-#returnscope-hud *{box-sizing:border-box}
-#returnscope-hud [hidden]{display:none!important}
-#returnscope-hud button,#returnscope-hud select{font:inherit;color:#d7dee7;background:#1c232c;border:1px solid #2f3a47;border-radius:6px;padding:2px 8px;cursor:pointer;
+.rs-box *{box-sizing:border-box}
+.rs-box [hidden]{display:none!important}
+.rs-box button,.rs-box select{font:inherit;color:#d7dee7;background:#1c232c;border:1px solid #2f3a47;border-radius:6px;padding:2px 8px;cursor:pointer;
  min-width:0;max-width:none;width:auto;height:auto;margin:0;line-height:1.45;box-shadow:none;text-transform:none;letter-spacing:normal;flex:none;opacity:1}
-#returnscope-hud input[type=range]{opacity:1;position:static;appearance:auto;-webkit-appearance:auto;height:auto;margin:0;background:transparent;border:0}
-#returnscope-hud span,#returnscope-hud div,#returnscope-hud b{min-width:0}
-#returnscope-hud .rs-tgl{display:inline-flex;align-items:center;gap:6px;background:transparent;border-color:transparent;padding:2px 4px;color:#a9b5c2}
-#returnscope-hud .rs-tgl:hover{border-color:transparent;color:#fff}
-#returnscope-hud .rs-sw{width:26px;height:14px;border-radius:7px;background:#2f3a47;position:relative;flex:none;transition:background .15s}
-#returnscope-hud .rs-sw:after{content:"";position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:#9fb0c2;transition:left .15s}
-#returnscope-hud .rs-tgl.rs-on .rs-sw{background:#1f6feb}
-#returnscope-hud .rs-tgl.rs-on .rs-sw:after{left:14px;background:#fff}
-#returnscope-hud button:hover,#returnscope-hud select:hover{border-color:#4cc2ff}
-#returnscope-hud button:disabled{opacity:.55;cursor:default}
-#returnscope-hud .rs-head{display:flex;align-items:center;gap:7px;padding:8px 10px 7px 12px;cursor:move;background:linear-gradient(180deg,#18202a,#141a21);border-bottom:1px solid #232c37}
-#returnscope-hud .rs-logo{width:10px;height:10px;border-radius:50%;flex:none;background:conic-gradient(#4cc2ff,#2ecc71,#f5d33b,#ff9f43,#4cc2ff);box-shadow:0 0 8px rgba(76,194,255,.6)}
-#returnscope-hud .rs-brand{font-weight:700;color:#fff;letter-spacing:.5px;white-space:nowrap;flex:none}
-#returnscope-hud .rs-net{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0f2a18;border:1px solid #1f4d2c;border-radius:5px;padding:0 6px;max-width:170px;min-width:40px!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
-#returnscope-hud .rs-net.rs-empty{color:#8b98a5;background:transparent;border-color:transparent;font-family:inherit}
-#returnscope-hud .rs-grow{flex:1}
-#returnscope-hud .rs-ico{width:24px!important;min-width:24px!important;height:24px!important;padding:0;display:grid;place-items:center;flex:none;border-color:transparent;background:transparent;font-size:13px;color:#9fb0c2}
-#returnscope-hud .rs-ico:hover{background:#222c37;border-color:#2f3a47;color:#fff}
-#returnscope-hud .rs-ico.rs-on{background:#16324a;border-color:#2b6a99;color:#cfeaff}
-#returnscope-hud .rs-verdict{display:flex;align-items:center;gap:9px;padding:10px 12px 4px}
-#returnscope-hud .rs-pill{flex:none;font-weight:700;font-size:12px;color:#0b0f14;border-radius:999px;padding:1px 10px}
-#returnscope-hud .rs-sum{color:#eef3f8;font-size:13px;font-weight:600}
-#returnscope-hud .rs-metrics{display:flex;flex-wrap:wrap;gap:4px 12px;padding:0 12px 8px;color:#8b98a5;font-size:11.5px}
-#returnscope-hud .rs-metrics span{cursor:help;border-bottom:1px dotted #46525f}
-#returnscope-hud .rs-metrics b{color:#d7dee7;font-weight:600}
-#returnscope-hud .rs-msg{color:#9aa7b4;padding:0 12px 8px;font-size:11.5px}
-#returnscope-hud .rs-issues{max-height:236px;overflow:auto;border-top:1px solid #232c37}
-#returnscope-hud .rs-issue{display:flex;gap:9px;padding:8px 12px;cursor:pointer;border-bottom:1px solid #1d252f}
-#returnscope-hud .rs-issue:hover{background:#18212b}
-#returnscope-hud .rs-nums{flex:none;display:flex;flex-direction:column;gap:4px;margin-top:1px}
-#returnscope-hud .rs-num{flex:none;width:19px!important;min-width:19px!important;height:19px!important;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#111;font-size:11px;padding:0;border:0;line-height:1}
-#returnscope-hud .rs-num:hover{outline:2px solid #fff}
-#returnscope-hud .rs-cnt{color:#8b98a5;font-weight:400;font-size:11px;margin-left:4px}
-#returnscope-hud .rs-prev{flex:none;font-size:11px;font-weight:600;color:#39ff88;border:1px solid #2ea043;border-radius:999px;padding:0 7px}
-#returnscope-hud .rs-ititle{color:#fff;font-weight:600}
-#returnscope-hud .rs-sevtag{font-size:10.5px;font-weight:600;border-radius:4px;padding:0 5px;margin-left:6px;vertical-align:1px}
-#returnscope-hud .rs-iwhy{color:#a9b5c2;font-size:11.5px}
-#returnscope-hud .rs-ifix{color:#cfe9d6;font-size:11.5px}
-#returnscope-hud .rs-ifix:before{content:"怎么改：";color:#2ecc71;font-weight:600}
-#returnscope-hud .rs-ok{padding:8px 12px;color:#9bd77a;border-top:1px solid #232c37;font-size:12px}
-#returnscope-hud .rs-fix{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid #232c37;background:#121a14}
-#returnscope-hud .rs-fix button{border-color:#2ea043;color:#7ee787;background:#132a1a;white-space:nowrap}
-#returnscope-hud .rs-fix button:hover{border-color:#56d364}
-#returnscope-hud .rs-fixinfo{color:#9fb0a5;font-size:11.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-#returnscope-hud .rs-fixinfo b{color:#39ff88}
-#returnscope-hud label{display:inline-flex;align-items:center;gap:5px;color:#a9b5c2;white-space:nowrap;cursor:pointer}
-#returnscope-hud .rs-panel{border-top:1px solid #232c37;padding:9px 12px 10px;background:#11161d}
-#returnscope-hud .rs-field{display:flex;align-items:center;gap:8px;min-height:28px}
-#returnscope-hud .rs-field>span:first-child{width:92px;flex:none;color:#8b98a5;white-space:nowrap}
-#returnscope-hud .rs-field b{color:#fff;font-weight:600;min-width:52px}
-#returnscope-hud .rs-field select{flex:1;min-width:0}
-#returnscope-hud .rs-hint{cursor:help;color:#5f6d7b;margin-left:2px}
-#returnscope-hud input[type=range]{flex:1;accent-color:#4cc2ff;cursor:pointer;min-width:0}
-#returnscope-hud input[type=checkbox]{accent-color:#4cc2ff}
-#returnscope-hud .rs-seg{display:flex}
-#returnscope-hud .rs-seg button{border-radius:0;margin-left:-1px;padding:2px 10px}
-#returnscope-hud .rs-seg button:first-child{border-radius:6px 0 0 6px;margin-left:0}
-#returnscope-hud .rs-seg button:last-child{border-radius:0 6px 6px 0}
-#returnscope-hud .rs-seg button.rs-on{background:#1f6feb;border-color:#1f6feb;color:#fff;position:relative}
-#returnscope-hud .rs-dim{color:#66737f;font-size:11px}
-#returnscope-hud .rs-help{max-height:340px;overflow:auto;font-size:12px;color:#b7c3cf;user-select:text}
-#returnscope-hud .rs-help h4{margin:4px 0 4px;color:#fff;font-size:12.5px}
-#returnscope-hud .rs-help h4:not(:first-child){margin-top:12px}
-#returnscope-hud .rs-help p{margin:0 0 4px}
-#returnscope-hud .rs-help svg{display:block;width:100%;height:auto;margin:6px 0 2px;border-radius:8px;background:#0b0f14}
-#returnscope-hud .rs-cap{display:flex;justify-content:space-around;color:#8b98a5;font-size:11px;margin-bottom:2px}
-#returnscope-hud .rs-leg{list-style:none;margin:2px 0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}
-#returnscope-hud .rs-leg li{display:flex;align-items:center;gap:7px;font-size:11.5px}
-#returnscope-hud .rs-li{width:26px;height:12px;flex:none;position:relative}
-#returnscope-hud .rs-li.heat{height:8px;border-radius:3px;background:${heatGradient()}}
-#returnscope-hud .rs-li.flow{border-top:2px dashed #fff;height:0;margin-top:1px}
-#returnscope-hud .rs-li.trace{border-top:2px solid #fff;height:0}
-#returnscope-hud .rs-li.term,#returnscope-hud .rs-li.xfer,#returnscope-hud .rs-li.fix,#returnscope-hud .rs-li.issue{width:12px;height:12px;border-radius:50%;margin:0 7px}
-#returnscope-hud .rs-li.term{border:2px solid #70f0ff}
-#returnscope-hud .rs-li.xfer{border:2px solid #2ed573}
-#returnscope-hud .rs-li.issue{background:#ff4757}
-#returnscope-hud .rs-li.fix{border:2px dashed #39ff88}
-#returnscope-hud .rs-kinds{margin:2px 0 0;padding-left:16px}
-#returnscope-hud .rs-kinds li{margin-bottom:3px}
-#returnscope-hud .rs-kinds b{color:#e6edf3}
-#returnscope-hud .rs-ico.rs-txt{width:auto!important;min-width:0!important;padding:0 8px;font-size:12px;font-weight:600;color:#cfeaff;border-color:#2b4a63;background:#132233}
-#returnscope-hud .rs-ico.rs-txt:hover{background:#18324a}
-#returnscope-hud .rs-board p{margin:0 0 8px;color:#a9b5c2;font-size:12px}
-#returnscope-hud .rs-go{border-color:#2b6a99;background:#16324a;color:#cfeaff;padding:3px 12px}
-#returnscope-hud .rs-prog{height:6px;border-radius:3px;background:#1f2933;overflow:hidden;margin:4px 0 6px}
-#returnscope-hud .rs-prog i{display:block;height:100%;background:linear-gradient(90deg,#4cc2ff,#2ecc71);transition:width .2s}
-#returnscope-hud .rs-chips{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 8px;align-items:center}
-#returnscope-hud .rs-chip{font-size:11.5px;font-weight:700;color:#0b0f14;border-radius:999px;padding:0 8px}
-#returnscope-hud .rs-nets{max-height:228px;overflow:auto;margin:0 -12px;border-top:1px solid #1d252f}
-#returnscope-hud .rs-netrow{display:flex;align-items:center;gap:8px;padding:5px 12px;cursor:pointer;border-bottom:1px solid #1a222b}
-#returnscope-hud .rs-netrow:hover{background:#18212b}
-#returnscope-hud .rs-netrow.rs-cur{background:#14283a}
-#returnscope-hud .rs-netname{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#e6edf3;min-width:0;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#returnscope-hud .rs-netwhy{color:#8b98a5;font-size:11.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#returnscope-hud .rs-netdl{color:#6e7b88;font-size:11px;white-space:nowrap}
-#returnscope-hud .rs-cls{flex:none;font-size:10.5px;border-radius:4px;padding:0 4px;border:1px solid #3a4654;color:#9fb0c2;cursor:help}
-#returnscope-hud .rs-cls.fast{border-color:#2b6a99;color:#8fd3ff}
-#returnscope-hud .rs-boardfoot{display:flex;align-items:center;gap:8px;margin-top:8px}
-#returnscope-hud .rs-spin{width:12px;height:12px;border:2px solid #4cc2ff;border-top-color:transparent;border-radius:50%;animation:rs-spin .8s linear infinite;display:inline-block;flex:none}
+.rs-box input[type=range]{opacity:1;position:static;appearance:auto;-webkit-appearance:auto;height:auto;margin:0;background:transparent;border:0}
+.rs-box span,.rs-box div,.rs-box b{min-width:0}
+.rs-box .rs-tgl{display:inline-flex;align-items:center;gap:6px;background:transparent;border-color:transparent;padding:2px 4px;color:#a9b5c2}
+.rs-box .rs-tgl:hover{border-color:transparent;color:#fff}
+.rs-box .rs-sw{width:26px;height:14px;border-radius:7px;background:#2f3a47;position:relative;flex:none;transition:background .15s}
+.rs-box .rs-sw:after{content:"";position:absolute;left:2px;top:2px;width:10px;height:10px;border-radius:50%;background:#9fb0c2;transition:left .15s}
+.rs-box .rs-tgl.rs-on .rs-sw{background:#1f6feb}
+.rs-box .rs-tgl.rs-on .rs-sw:after{left:14px;background:#fff}
+.rs-box button:hover,.rs-box select:hover{border-color:#4cc2ff}
+.rs-box button:disabled{opacity:.55;cursor:default}
+.rs-box .rs-head{display:flex;align-items:center;gap:7px;padding:8px 10px 7px 12px;cursor:move;background:linear-gradient(180deg,#18202a,#141a21);border-bottom:1px solid #232c37}
+.rs-box .rs-logo{width:10px;height:10px;border-radius:50%;flex:none;background:conic-gradient(#4cc2ff,#2ecc71,#f5d33b,#ff9f43,#4cc2ff);box-shadow:0 0 8px rgba(76,194,255,.6)}
+.rs-box .rs-brand{font-weight:700;color:#fff;letter-spacing:.5px;white-space:nowrap;flex:none}
+.rs-box .rs-net{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#7ee787;background:#0f2a18;border:1px solid #1f4d2c;border-radius:5px;padding:0 6px;max-width:170px;min-width:40px!important;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+.rs-box .rs-net.rs-empty{color:#8b98a5;background:transparent;border-color:transparent;font-family:inherit}
+.rs-box .rs-grow{flex:1}
+.rs-box .rs-ico{width:24px!important;min-width:24px!important;height:24px!important;padding:0;display:grid;place-items:center;flex:none;border-color:transparent;background:transparent;font-size:13px;color:#9fb0c2}
+.rs-box .rs-ico:hover{background:#222c37;border-color:#2f3a47;color:#fff}
+.rs-box .rs-ico.rs-on{background:#16324a;border-color:#2b6a99;color:#cfeaff}
+.rs-box .rs-verdict{display:flex;align-items:center;gap:9px;padding:10px 12px 4px}
+.rs-box .rs-pill{flex:none;font-weight:700;font-size:12px;color:#0b0f14;border-radius:999px;padding:1px 10px}
+.rs-box .rs-sum{color:#eef3f8;font-size:13px;font-weight:600}
+.rs-box .rs-metrics{display:flex;flex-wrap:wrap;gap:4px 12px;padding:0 12px 8px;color:#8b98a5;font-size:11.5px}
+.rs-box .rs-metrics span{cursor:help;border-bottom:1px dotted #46525f}
+.rs-box .rs-metrics b{color:#d7dee7;font-weight:600}
+.rs-box .rs-msg{color:#9aa7b4;padding:0 12px 8px;font-size:11.5px}
+.rs-box .rs-issues{max-height:236px;overflow:auto;border-top:1px solid #232c37}
+.rs-box .rs-issue{display:flex;gap:9px;padding:8px 12px;cursor:pointer;border-bottom:1px solid #1d252f}
+.rs-box .rs-issue:hover{background:#18212b}
+.rs-box .rs-nums{flex:none;display:flex;flex-direction:column;gap:4px;margin-top:1px}
+.rs-box .rs-num{flex:none;width:19px!important;min-width:19px!important;height:19px!important;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#111;font-size:11px;padding:0;border:0;line-height:1}
+.rs-box .rs-num:hover{outline:2px solid #fff}
+.rs-box .rs-cnt{color:#8b98a5;font-weight:400;font-size:11px;margin-left:4px}
+.rs-box .rs-prev{flex:none;font-size:11px;font-weight:600;color:#39ff88;border:1px solid #2ea043;border-radius:999px;padding:0 7px}
+.rs-box .rs-ititle{color:#fff;font-weight:600}
+.rs-box .rs-sevtag{font-size:10.5px;font-weight:600;border-radius:4px;padding:0 5px;margin-left:6px;vertical-align:1px}
+.rs-box .rs-iwhy{color:#a9b5c2;font-size:11.5px}
+.rs-box .rs-ifix{color:#cfe9d6;font-size:11.5px}
+.rs-box .rs-ifix:before{content:"怎么改：";color:#2ecc71;font-weight:600}
+.rs-box .rs-ok{padding:8px 12px;color:#9bd77a;border-top:1px solid #232c37;font-size:12px}
+.rs-box .rs-fix{display:flex;align-items:center;gap:8px;padding:8px 12px;border-top:1px solid #232c37;background:#121a14}
+.rs-box .rs-fix button{border-color:#2ea043;color:#7ee787;background:#132a1a;white-space:nowrap}
+.rs-box .rs-fix button:hover{border-color:#56d364}
+.rs-box .rs-fixinfo{color:#9fb0a5;font-size:11.5px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.rs-box .rs-fixinfo b{color:#39ff88}
+.rs-box label{display:inline-flex;align-items:center;gap:5px;color:#a9b5c2;white-space:nowrap;cursor:pointer}
+.rs-box .rs-panel{border-top:1px solid #232c37;padding:9px 12px 10px;background:#11161d}
+.rs-box .rs-field{display:flex;align-items:center;gap:8px;min-height:28px}
+.rs-box .rs-field>span:first-child{width:92px;flex:none;color:#8b98a5;white-space:nowrap}
+.rs-box .rs-field b{color:#fff;font-weight:600;min-width:52px}
+.rs-box .rs-field select{flex:1;min-width:0}
+.rs-box .rs-hint{cursor:help;color:#5f6d7b;margin-left:2px}
+.rs-box input[type=range]{flex:1;accent-color:#4cc2ff;cursor:pointer;min-width:0}
+.rs-box input[type=checkbox]{accent-color:#4cc2ff}
+.rs-box .rs-seg{display:flex}
+.rs-box .rs-seg button{border-radius:0;margin-left:-1px;padding:2px 10px}
+.rs-box .rs-seg button:first-child{border-radius:6px 0 0 6px;margin-left:0}
+.rs-box .rs-seg button:last-child{border-radius:0 6px 6px 0}
+.rs-box .rs-seg button.rs-on{background:#1f6feb;border-color:#1f6feb;color:#fff;position:relative}
+.rs-box .rs-dim{color:#66737f;font-size:11px}
+.rs-box .rs-help{max-height:340px;overflow:auto;font-size:12px;color:#b7c3cf;user-select:text}
+.rs-box .rs-help h4{margin:4px 0 4px;color:#fff;font-size:12.5px}
+.rs-box .rs-help h4:not(:first-child){margin-top:12px}
+.rs-box .rs-help p{margin:0 0 4px}
+.rs-box .rs-help svg{display:block;width:100%;height:auto;margin:6px 0 2px;border-radius:8px;background:#0b0f14}
+.rs-box .rs-cap{display:flex;justify-content:space-around;color:#8b98a5;font-size:11px;margin-bottom:2px}
+.rs-box .rs-leg{list-style:none;margin:2px 0;padding:0;display:grid;grid-template-columns:1fr 1fr;gap:4px 10px}
+.rs-box .rs-leg li{display:flex;align-items:center;gap:7px;font-size:11.5px}
+.rs-box .rs-li{width:26px;height:12px;flex:none;position:relative}
+.rs-box .rs-li.heat{height:8px;border-radius:3px;background:${heatGradient()}}
+.rs-box .rs-li.flow{border-top:2px dashed #fff;height:0;margin-top:1px}
+.rs-box .rs-li.trace{border-top:2px solid #fff;height:0}
+.rs-box .rs-li.term,.rs-box .rs-li.xfer,.rs-box .rs-li.fix,.rs-box .rs-li.issue{width:12px;height:12px;border-radius:50%;margin:0 7px}
+.rs-box .rs-li.term{border:2px solid #70f0ff}
+.rs-box .rs-li.xfer{border:2px solid #2ed573}
+.rs-box .rs-li.issue{background:#ff4757}
+.rs-box .rs-li.fix{border:2px dashed #39ff88}
+.rs-box .rs-kinds{margin:2px 0 0;padding-left:16px}
+.rs-box .rs-kinds li{margin-bottom:3px}
+.rs-box .rs-kinds b{color:#e6edf3}
+.rs-box .rs-ico.rs-txt{width:auto!important;min-width:0!important;padding:0 8px;font-size:12px;font-weight:600;color:#cfeaff;border-color:#2b4a63;background:#132233}
+.rs-box .rs-ico.rs-txt:hover{background:#18324a}
+.rs-box .rs-board p{margin:0 0 8px;color:#a9b5c2;font-size:12px}
+.rs-box .rs-go{border-color:#2b6a99;background:#16324a;color:#cfeaff;padding:3px 12px}
+.rs-box .rs-prog{height:6px;border-radius:3px;background:#1f2933;overflow:hidden;margin:4px 0 6px}
+.rs-box .rs-prog i{display:block;height:100%;background:linear-gradient(90deg,#4cc2ff,#2ecc71);transition:width .2s}
+.rs-box .rs-chips{display:flex;gap:6px;flex-wrap:wrap;margin:2px 0 8px;align-items:center}
+.rs-box .rs-chip{font-size:11.5px;font-weight:700;color:#0b0f14;border-radius:999px;padding:0 8px}
+.rs-box .rs-nets{max-height:228px;overflow:auto;margin:0 -12px;border-top:1px solid #1d252f}
+.rs-box .rs-netrow{display:flex;align-items:center;gap:8px;padding:5px 12px;cursor:pointer;border-bottom:1px solid #1a222b}
+.rs-box .rs-netrow:hover{background:#18212b}
+.rs-box .rs-netrow.rs-cur{background:#14283a}
+.rs-box .rs-netname{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:#e6edf3;min-width:0;max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rs-box .rs-netwhy{color:#8b98a5;font-size:11.5px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rs-box .rs-netdl{color:#6e7b88;font-size:11px;white-space:nowrap}
+.rs-box .rs-cls{flex:none;font-size:10.5px;border-radius:4px;padding:0 4px;border:1px solid #3a4654;color:#9fb0c2;cursor:help}
+.rs-box .rs-cls.fast{border-color:#2b6a99;color:#8fd3ff}
+.rs-box .rs-boardfoot{display:flex;align-items:center;gap:8px;margin-top:8px}
+.rs-box .rs-spin{width:12px;height:12px;border:2px solid #4cc2ff;border-top-color:transparent;border-radius:50%;animation:rs-spin .8s linear infinite;display:inline-block;flex:none}
 @keyframes rs-spin{to{transform:rotate(360deg)}}
+:host{all:initial;display:block}
+.rs-box .rs-head{flex:none}
+.rs-box .rs-body{overflow-y:auto;overflow-x:hidden;min-height:0;flex:1 1 auto}
+.rs-box ::-webkit-scrollbar{width:8px;height:8px}
+.rs-box ::-webkit-scrollbar-thumb{background:#2f3a47;border-radius:4px}
+.rs-box ::-webkit-scrollbar-thumb:hover{background:#3d4b5c}
+.rs-box ::-webkit-scrollbar-track,.rs-box ::-webkit-scrollbar-corner{background:transparent}
+.rs-box .rs-warn{color:#f5c26b;padding:0 12px 8px;font-size:11.5px}
+.rs-box .rs-progrow{display:flex;align-items:center;gap:8px}
+.rs-box .rs-progrow button{padding:0 10px}
+.rs-box .rs-stale{color:#f5a524!important}
+.rs-box .rs-netdl.rs-precise{color:#9fb0c2}
 `;
 
 /** 帮助页插图：左边"好"（回流在走线正下方），右边"差"（铜皮有缝，回流绕路） */
@@ -183,39 +205,33 @@ const ILLUSTRATION = `<svg viewBox="0 0 360 120" xmlns="http://www.w3.org/2000/s
 <circle cx="270" cy="61" r="9" fill="#ff4757"/><text x="270" y="65" text-anchor="middle" font-size="11" font-weight="700" fill="#111">1</text>
 </svg>`;
 
-function esc(s: string): string {
-	return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
-}
-
 const SEV_BG = { high: 'rgba(255,71,87,.18)', medium: 'rgba(255,165,2,.18)', low: 'rgba(236,204,104,.15)' } as const;
-const SEV_WORD = { high: '严重', medium: '注意', low: '提示' } as const;
 
-export class Hud {
-	readonly el: HTMLDivElement;
-	private style: HTMLStyleElement;
-	private cb: HudCallbacks;
-	private lastKey = '';
-	private state: HudState | null = null;
-	private placed = false;
-	private panel: 'none' | 'settings' | 'help' | 'board' = 'none';
-	private boardKey = '';
+const POS_KEY = 'returnscope.hudPos';
 
-	constructor(cb: HudCallbacks) {
-		this.cb = cb;
-		this.style = document.createElement('style');
-		this.style.id = 'returnscope-hud-style';
-		this.style.textContent = CSS;
-		this.el = document.createElement('div');
-		this.el.id = 'returnscope-hud';
-		this.el.innerHTML = `
+const TEMPLATE = `
 <div class="rs-head"><span class="rs-logo"></span><span class="rs-brand">回流透视</span><span class="rs-net rs-empty" data-k="net">—</span><span data-k="spin"></span><span class="rs-grow"></span>
 	<button class="rs-ico rs-txt" data-k="board" title="全板体检：把整块板的网络都算一遍，问题点标在画布上，最差的排在前面">体检</button><button class="rs-ico" data-k="help" title="怎么看这张图">?</button><button class="rs-ico" data-k="gear" title="显示设置">⚙</button><button class="rs-ico" data-k="panel" title="打开详细面板：大图、层叠截面、扫频">⤢</button><button class="rs-ico" data-k="close" title="关闭回流透视">✕</button></div>
+<div class="rs-body">
 <div class="rs-verdict"><span class="rs-pill" data-k="pill">—</span><span class="rs-cls" data-k="cls" hidden></span><span class="rs-sum" data-k="sum"></span><span class="rs-grow"></span><span class="rs-prev" data-k="prevTag" title="正在预览补上建议元件之后的结果" hidden>预览修复后</span></div>
 <div class="rs-metrics" data-k="metrics"></div>
+<div class="rs-warn" data-k="warn" hidden></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues"></div>
 <div class="rs-fix" data-k="fixRow" hidden><button data-k="fix" title="在换层过孔附近找满足间距的位置，补去耦电容或地过孔，并重新计算效果">✦ 自动找修复位置</button><span class="rs-fixinfo" data-k="fixInfo"></span><button class="rs-tgl" data-k="fixPreview" title="画布和上面的结论切换成“补上之后”的样子"><span class="rs-sw"></span>预览</button></div>
-<div class="rs-panel rs-board" data-k="boardBox" hidden></div>
+<div class="rs-panel rs-board" data-k="boardBox" hidden>
+	<div data-b="intro"><p>把整块板的每条信号网络都算一遍：问题点会标在画布上，最差的网络排在最前面，点一下就能看那条网络的回流。</p>
+	<button class="rs-go" data-a="scan">开始体检</button><span class="rs-dim" style="margin-left:8px">约需几十秒，期间可以继续操作</span></div>
+	<div data-b="run" hidden>
+		<div class="rs-progrow" data-b="progRow"><span class="rs-dim" data-b="progTxt"></span><span class="rs-grow"></span><button data-a="stop" title="停下来，已经算完的保留">停止</button></div>
+		<div class="rs-prog" data-b="progBar"><i data-b="bar"></i></div>
+		<div class="rs-chips" data-b="chips"></div>
+		<p class="rs-stale" data-b="stale" hidden>板子改过了，结果可能已过时，可以重新体检。</p>
+		<p class="rs-dim" data-b="capped" style="margin:-2px 0 8px" hidden></p>
+		<div class="rs-nets" data-b="list"></div>
+		<div class="rs-boardfoot"><button class="rs-tgl" data-a="spots" title="在画布上标出所有网络的问题点"><span class="rs-sw"></span>画布上标出问题点</button><span class="rs-grow"></span><button data-a="scan" data-b="rescan">↻ 重新体检</button></div>
+	</div>
+</div>
 <div class="rs-panel" data-k="settings" hidden>
 	<div class="rs-field"><span>显示方式</span><span class="rs-seg"><button data-k="modeOverlay" title="叠加在画布上方，随视图同步；不改工程、不切图层，可以边看边布线">叠加</button><button data-k="modeColor" title="做成一张图片放在文档层；查看期间当前层切到文档层">彩色图</button><button data-k="modeBands" title="顶层装配层上的单色等值区域">等值区</button></span></div>
 	<div class="rs-field"><span>查看哪层铜<span class="rs-hint" title="${esc(METRIC_HELP.plane)}">ⓘ</span></span><select data-k="plane"></select></div>
@@ -245,13 +261,88 @@ export class Hud {
 	<h4>常见问题怎么改</h4>
 	<ul class="rs-kinds">${(['split-crossing', 'no-return-via', 'plane-edge', 'no-reference'] as const).map((k) => `<li><b>${ISSUE_TEXT[k].title}</b>：${esc(ISSUE_TEXT[k].fix)}</li>`).join('')}</ul>
 	<h4>小技巧</h4>
-	<p>点画布上另一条走线就会切换；点问题卡片会跳到那个位置；控制条可以拖到任何地方。</p>
+	<p>点画布上另一条走线就会切换；点问题卡片会跳到那个位置；控制条可以拖到任何地方，下次打开还在原处。</p>
+</div>
 </div>`;
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
-		q<HTMLInputElement>('freq').addEventListener('input', (e) => cb.onFreq(Number((e.target as HTMLInputElement).value)));
-		q<HTMLInputElement>('transparency').addEventListener('change', (e) => cb.onTransparency(Number((e.target as HTMLInputElement).value)));
-		q<HTMLInputElement>('transparency').addEventListener('input', (e) => {
-			q('tLabel').textContent = `${(e.target as HTMLInputElement).value}%`;
+
+/** 分析结果的身份编号：内容相同的新结果也要重画（例如改板后重算出同样的问题数） */
+const ids = new WeakMap<object, number>();
+let idSeq = 0;
+function idOf(o: object | null): number {
+	if (!o) return 0;
+	let v = ids.get(o);
+	if (!v) {
+		v = ++idSeq;
+		ids.set(o, v);
+	}
+	return v;
+}
+
+export class Hud {
+	/** 挂在宿主页面上的宿主元素（position:fixed）；内容在它的 Shadow DOM 里 */
+	readonly el: HTMLDivElement;
+	private root: ShadowRoot | HTMLElement;
+	private box: HTMLDivElement;
+	private cb: HudCallbacks;
+	private lastKey = '';
+	private state: HudState | null = null;
+	private placed = false;
+	/** 最近一次放置的视口坐标（重新挂到别的容器时按它复位） */
+	private pos: { x: number; y: number } | null = null;
+	private panel: 'none' | 'settings' | 'help' | 'board' = 'none';
+	private boardKey = '';
+	private listKey = '';
+	private listHover = false;
+	private listPending = false;
+	/** 正在拖滑块：刷新时不要把滑块拨回去 */
+	private sliding = false;
+	private onResize = (): void => this.clampIntoView();
+
+	constructor(cb: HudCallbacks) {
+		this.cb = cb;
+		this.el = document.createElement('div');
+		this.el.id = 'returnscope-hud';
+		this.el.style.cssText = 'position:fixed;left:0;top:0;z-index:6;';
+		let root: ShadowRoot | HTMLElement;
+		try {
+			root = this.el.attachShadow({ mode: 'open' });
+		}
+		catch {
+			root = this.el;
+		}
+		this.root = root;
+		const style = document.createElement('style');
+		style.textContent = CSS;
+		this.box = document.createElement('div');
+		this.box.className = 'rs-box';
+		this.box.innerHTML = TEMPLATE;
+		root.append(style, this.box);
+
+		const q = <T extends HTMLElement>(k: string): T => this.q<T>(k);
+		const freq = q<HTMLInputElement>('freq');
+		const tr = q<HTMLInputElement>('transparency');
+		for (const r of [freq, tr]) {
+			r.addEventListener('pointerdown', () => {
+				this.sliding = true;
+			});
+			r.addEventListener('pointerup', () => {
+				this.sliding = false;
+			});
+			r.addEventListener('blur', () => {
+				this.sliding = false;
+			});
+		}
+		freq.addEventListener('input', () => {
+			q('freqLabel').textContent = FREQ_LABEL[Number(freq.value)];
+			cb.onFreq(Number(freq.value));
+		});
+		tr.addEventListener('input', () => {
+			q('tLabel').textContent = `${tr.value}%`;
+			cb.onTransparency(Number(tr.value), false);
+		});
+		tr.addEventListener('change', () => {
+			this.sliding = false;
+			cb.onTransparency(Number(tr.value), true);
 		});
 		q<HTMLSelectElement>('plane').addEventListener('change', (e) => cb.onPlane(Number((e.target as HTMLSelectElement).value)));
 		q('modeOverlay').addEventListener('click', () => cb.onMode('overlay'));
@@ -267,71 +358,133 @@ export class Hud {
 		q('gear').addEventListener('click', () => this.toggle('settings'));
 		q('help').addEventListener('click', () => this.toggle('help'));
 		q('board').addEventListener('click', () => this.toggle('board'));
-		this.bindDrag(this.el.querySelector('.rs-head') as HTMLElement);
+		// 问题卡片：委托在列表上，列表重建也不丢
+		q('issues').addEventListener('click', (e) => {
+			const el = (e.target as HTMLElement).closest<HTMLElement>('[data-i]');
+			const a = this.shownAnalysis();
+			if (el && a) this.cb.onIssue(a.issues[Number(el.dataset.i)]);
+		});
+		this.bindBoard();
+		this.bindDrag(this.box.querySelector('.rs-head') as HTMLElement);
+	}
+
+	private q<T extends HTMLElement>(k: string): T {
+		return this.root.querySelector(`[data-k="${k}"]`) as T;
+	}
+
+	private b<T extends HTMLElement>(k: string): T {
+		return this.root.querySelector(`[data-b="${k}"]`) as T;
 	}
 
 	mount(parent: HTMLElement, anchor: DOMRect): void {
-		document.head.appendChild(this.style);
 		parent.appendChild(this.el);
+		window.addEventListener('resize', this.onResize);
 		if (!this.placed) {
 			this.placed = true;
-			this.moveTo(anchor.left + 14, anchor.top + 14);
+			const saved = loadPos();
+			if (saved) this.moveTo(saved.x, saved.y);
+			else this.moveTo(anchor.left + 14, anchor.top + 14);
 		}
+		else if (this.pos) this.moveTo(this.pos.x, this.pos.y);
 	}
 
 	unmount(): void {
 		this.el.remove();
-		this.style.remove();
+		window.removeEventListener('resize', this.onResize);
 	}
 
 	/** 体检、设置、帮助三个面板互斥展开 */
 	toggle(p: 'settings' | 'help' | 'board', force?: boolean): void {
 		this.panel = force === true ? p : force === false ? 'none' : this.panel === p ? 'none' : p;
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
-		q('settings').hidden = this.panel !== 'settings';
-		q('helpBox').hidden = this.panel !== 'help';
-		q('boardBox').hidden = this.panel !== 'board';
-		q('gear').classList.toggle('rs-on', this.panel === 'settings');
-		q('help').classList.toggle('rs-on', this.panel === 'help');
-		q('board').classList.toggle('rs-on', this.panel === 'board');
+		this.q('settings').hidden = this.panel !== 'settings';
+		this.q('helpBox').hidden = this.panel !== 'help';
+		this.q('boardBox').hidden = this.panel !== 'board';
+		this.q('gear').classList.toggle('rs-on', this.panel === 'settings');
+		this.q('help').classList.toggle('rs-on', this.panel === 'help');
+		this.q('board').classList.toggle('rs-on', this.panel === 'board');
 		if (this.panel === 'board' && this.state) this.renderBoard(this.state);
+		this.fitIntoView();
 	}
 
-	/** 以视口坐标定位（父容器可能是 fixed 的包含块，先归零再用实测偏移修正） */
+	/** 展开面板后底部超出视口：整体上移到放得下（放不下就顶到最上，内容区自己滚动） */
+	private fitIntoView(): void {
+		if (!this.el.isConnected) return;
+		const r = this.box.getBoundingClientRect();
+		const over = r.bottom - ((window.innerHeight || 800) - 8);
+		if (over > 0) this.moveTo(r.left, Math.max(0, r.top - over));
+		else this.clampIntoView();
+	}
+
+	/**
+	 * 以视口坐标定位，并限制在视口内：至少露出标题栏的一段，拖不丢。
+	 * 父容器可能是 fixed 的包含块（带 transform 等），先归零再用实测偏移修正
+	 */
 	private moveTo(x: number, y: number): void {
+		const w = this.box.offsetWidth || 408;
+		const vw = window.innerWidth || 1280;
+		const vh = window.innerHeight || 800;
+		x = Math.min(Math.max(x, 80 - w), vw - 80);
+		y = Math.min(Math.max(y, 0), Math.max(0, vh - 36));
 		this.el.style.left = '0px';
 		this.el.style.top = '0px';
 		const r = this.el.getBoundingClientRect();
 		this.el.style.left = `${x - r.left}px`;
 		this.el.style.top = `${y - r.top}px`;
+		this.pos = { x, y };
 	}
 
+	private clampIntoView(): void {
+		if (!this.el.isConnected) return;
+		const r = this.el.getBoundingClientRect();
+		this.moveTo(r.left, r.top);
+	}
+
+	/** 指针捕获拖动：拖过画布 iframe 不会"粘住"，松手或失去捕获即结束；不往 window 上挂监听 */
 	private bindDrag(handle: HTMLElement): void {
-		let start: { x: number; y: number; l: number; t: number } | null = null;
-		handle.addEventListener('mousedown', (e) => {
-			if ((e.target as HTMLElement).closest('button,select,input')) return;
+		let start: { x: number; y: number; l: number; t: number; id: number } | null = null;
+		handle.style.touchAction = 'none';
+		handle.addEventListener('pointerdown', (e) => {
+			if (e.button !== 0 || (e.target as HTMLElement).closest('button,select,input')) return;
 			const r = this.el.getBoundingClientRect();
-			start = { x: e.clientX, y: e.clientY, l: r.left, t: r.top };
+			start = { x: e.clientX, y: e.clientY, l: r.left, t: r.top, id: e.pointerId };
+			try {
+				handle.setPointerCapture(e.pointerId);
+			}
+			catch { /* 不支持指针捕获时退化为普通拖动 */ }
 			e.preventDefault();
 		});
-		window.addEventListener('mousemove', (e) => {
-			if (start) this.moveTo(start.l + e.clientX - start.x, start.t + e.clientY - start.y);
+		handle.addEventListener('pointermove', (e) => {
+			if (start && e.pointerId === start.id) this.moveTo(start.l + e.clientX - start.x, start.t + e.clientY - start.y);
 		});
-		window.addEventListener('mouseup', () => {
+		const end = (e: PointerEvent): void => {
+			if (!start || e.pointerId !== start.id) return;
 			start = null;
-		});
+			if (this.pos) savePos(this.pos);
+		};
+		handle.addEventListener('pointerup', end);
+		handle.addEventListener('pointercancel', end);
+		handle.addEventListener('lostpointercapture', end);
+	}
+
+	private shownAnalysis(): NetAnalysis | null {
+		const s = this.state;
+		if (!s) return null;
+		const preview = !!(s.fix.preview && s.fix.report && s.fix.report.net === s.analysis?.net);
+		return preview ? s.fix.report!.analysis : s.analysis;
 	}
 
 	update(s: HudState): void {
 		this.state = s;
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
+		const q = <T extends HTMLElement>(k: string): T => this.q<T>(k);
 		q('net').textContent = s.net || '点选一条走线';
 		q('net').classList.toggle('rs-empty', !s.net);
-		q('spin').innerHTML = s.busy || s.fix.busy ? '<span class="rs-spin"></span>' : '';
-		q<HTMLInputElement>('freq').value = String(s.freqIdx);
-		q('freqLabel').textContent = FREQ_LABEL[s.freqIdx];
-		q<HTMLInputElement>('transparency').value = String(s.transparency);
-		q('tLabel').textContent = `${s.transparency}%`;
+		q('spin').innerHTML = s.busy || s.fix.busy || s.scan.busy ? '<span class="rs-spin"></span>' : '';
+		if (!this.sliding) {
+			q<HTMLInputElement>('freq').value = String(s.freqIdx);
+			q<HTMLInputElement>('transparency').value = String(s.transparency);
+			q('freqLabel').textContent = FREQ_LABEL[s.freqIdx];
+			q('tLabel').textContent = `${s.transparency}%`;
+		}
 		q('info').textContent = s.drawInfo;
 		q('modeOverlay').classList.toggle('rs-on', s.mode === 'overlay');
 		q('modeColor').classList.toggle('rs-on', s.mode === 'color');
@@ -341,9 +494,9 @@ export class Hud {
 		q('animate').hidden = s.mode !== 'overlay';
 		// 预览修复后：结论、指标、问题列表都换成修复后的结果，与画布上的编号一致
 		const preview = !!(s.fix.preview && s.fix.report && s.fix.report.net === s.analysis?.net);
-		const a = preview ? s.fix.report!.analysis : s.analysis;
+		const a = this.shownAnalysis();
 		q('prevTag').hidden = !preview;
-		const key = a ? `${preview}|${a.net}|${a.freq}|${a.planes.map((p) => p.name).join(',')}|${s.plane}|${a.issues.length}|${a.metrics.deltaLnH}` : `none|${s.net}`;
+		const key = a ? `${idOf(a)}|${preview}|${s.plane}` : `none|${s.net}`;
 		if (key !== this.lastKey) {
 			this.lastKey = key;
 			const sel = q<HTMLSelectElement>('plane');
@@ -353,58 +506,105 @@ export class Hud {
 			this.renderVerdict(a);
 			this.renderIssues(a);
 		}
+		const warn = [s.notice, s.boardWarn ? `读板提示：${s.boardWarn}` : ''].filter(Boolean).join('；');
+		q('warn').textContent = warn;
+		q('warn').hidden = !warn;
 		q('msg').textContent = s.message;
 		q('msg').hidden = !s.message;
 		this.renderFix(s);
 		if (this.panel === 'board') this.renderBoard(s);
 	}
 
+	/** 体检面板的事件都委托在面板上：列表重建不会丢点击；点网络用"按下"就生效，不怕按下与松开之间列表重排 */
+	private bindBoard(): void {
+		const box = this.q('boardBox');
+		box.addEventListener('click', (e) => {
+			const a = (e.target as HTMLElement).closest<HTMLElement>('[data-a]')?.dataset.a;
+			if (a === 'scan') this.cb.onScan();
+			else if (a === 'stop') this.cb.onScanStop();
+			else if (a === 'spots') this.cb.onSpots(!this.state?.scan.show);
+		});
+		const list = this.b('list');
+		list.addEventListener('pointerdown', (e) => {
+			if (e.button !== 0) return;
+			const row = (e.target as HTMLElement).closest<HTMLElement>('.rs-netrow');
+			if (row?.dataset.net) this.cb.onScanPick(row.dataset.net);
+		});
+		// 鼠标停在列表上时不重排（体检中每 0.3 s 会来新结果），移开后再刷新
+		list.addEventListener('pointerenter', () => {
+			this.listHover = true;
+		});
+		list.addEventListener('pointerleave', () => {
+			this.listHover = false;
+			if (this.listPending && this.state) this.renderList(this.state);
+		});
+	}
+
 	/** 全板体检：开始按钮 / 进度 / 汇总 + 最差网络列表（点一行看那条网络） */
 	private renderBoard(s: HudState): void {
-		const box = this.el.querySelector('[data-k="boardBox"]') as HTMLElement;
 		const sc = s.scan;
 		const rows = sc.rows ?? [];
-		const key = `${sc.busy}|${sc.done}|${rows.length}|${sc.show}|${sc.stale}|${s.net}`;
-		if (key === this.boardKey) return;
+		const key = `${sc.busy}|${sc.done}|${sc.total}|${rows.length}|${sc.show}|${sc.stale}|${s.net}|${rows.filter((r) => r.precise).length}`;
+		if (key === this.boardKey && !this.listPending) return;
 		this.boardKey = key;
+		const started = !!(sc.rows || sc.busy);
+		this.b('intro').hidden = started;
+		this.b('run').hidden = !started;
+		if (!started) return;
+		this.b('progRow').hidden = !sc.busy;
+		this.b('progBar').hidden = !sc.busy;
+		if (sc.busy) {
+			const pct = sc.total ? Math.round((sc.done / sc.total) * 100) : 0;
+			this.b('progTxt').textContent = `正在检查 ${sc.done}/${sc.total} · ${sc.current}`;
+			this.b('bar').style.width = `${pct}%`;
+		}
+		const count: Record<VerdictLevel, number> = { bad: 0, warn: 0, ok: 0, good: 0, na: 0 };
+		for (const r of rows) count[levelFrom(r)]++;
+		const spots = rows.reduce((n, r) => n + (r.spots ?? []).filter((x) => x.severity !== 'low').length, 0);
+		const levels: VerdictLevel[] = ['bad', 'warn', 'ok', 'good', ...(count.na ? ['na' as const] : [])];
+		this.b('chips').innerHTML = `${levels.map((l) => `<span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]} ${count[l]}</span>`).join('')}<span class="rs-dim">共 ${rows.length} 条网络 · 问题点 ${spots} 处${!sc.busy && sc.total && rows.length < sc.total ? `（已停止，还有 ${sc.total - rows.length} 条没算）` : ''}</span>`;
+		this.b('stale').hidden = !sc.stale;
+		const capped = rows.filter((r) => r.high && ['slow', 'power'].includes(signalClass(r.net))).length;
+		const cp = this.b('capped');
+		cp.hidden = !capped;
+		cp.textContent = capped ? `另有 ${capped} 条低速信号或电源走线也有回流问题，影响较小，已判为"一般"并排在后面。` : '';
+		const sp = this.root.querySelector('[data-a="spots"]') as HTMLElement;
+		sp.classList.toggle('rs-on', sc.show);
+		this.b('rescan').hidden = sc.busy;
+		this.renderList(s);
+	}
+
+	private renderList(s: HudState): void {
+		const sc = s.scan;
+		const rows = sc.rows ?? [];
+		const key = `${rows.length}|${s.net}|${rows.filter((r) => r.precise).length}|${rows.map((r) => r.net).join(',').length}`;
+		if (key === this.listKey && !this.listPending) return;
+		if (this.listHover) {
+			this.listPending = true;
+			return;
+		}
+		this.listPending = false;
+		this.listKey = key;
 		const lv = (r: ScanRow): VerdictLevel => levelFrom(r);
 		const rank: Record<VerdictLevel, number> = { bad: 0, warn: 1, ok: 2, good: 3, na: 4 };
 		const crank: Record<SignalClass, number> = { fast: 0, other: 1, slow: 2, power: 3 };
-		let html = '';
-		if (!sc.rows && !sc.busy) {
-			html = `<p>把整块板的每条信号网络都算一遍：问题点会标在画布上，最差的网络排在最前面，点一下就能看那条网络的回流。</p>
-<button class="rs-go" data-a="scan">开始体检</button><span class="rs-dim" style="margin-left:8px">约需几十秒，期间可以继续操作</span>`;
-		}
-		else {
-			if (sc.busy) {
-				const pct = sc.total ? Math.round((sc.done / sc.total) * 100) : 0;
-				html += `<div class="rs-dim">正在检查 ${sc.done}/${sc.total} · ${esc(sc.current)}</div><div class="rs-prog"><i style="width:${pct}%"></i></div>`;
-			}
-			const count: Record<VerdictLevel, number> = { bad: 0, warn: 0, ok: 0, good: 0, na: 0 };
-			for (const r of rows) count[lv(r)]++;
-			const spots = rows.reduce((n, r) => n + (r.spots ?? []).filter((x) => x.severity !== 'low').length, 0);
-			html += `<div class="rs-chips">${(['bad', 'warn', 'ok', 'good'] as VerdictLevel[]).map((l) => `<span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]} ${count[l]}</span>`).join('')}<span class="rs-dim">共 ${rows.length} 条网络 · 问题点 ${spots} 处</span></div>`;
-			if (sc.stale) html += `<p style="color:#f5a524">板子改过了，结果可能已过时，可以重新体检。</p>`;
-			const sorted = [...rows].sort((p, q) => rank[lv(p)] - rank[lv(q)] || crank[signalClass(p.net)] - crank[signalClass(q.net)] || (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
-			const capped = rows.filter((r) => r.high && ['slow', 'power'].includes(signalClass(r.net))).length;
-			if (capped) html += `<p class="rs-dim" style="margin:-2px 0 8px">另有 ${capped} 条低速信号或电源走线也有回流问题，影响较小，已判为"一般"并排在后面。</p>`;
-			html += `<div class="rs-nets">${sorted.map((r) => {
-				const l = lv(r);
-				const worst = (r.spots ?? []).slice().sort((p, q) => (p.severity === 'high' ? 0 : p.severity === 'medium' ? 1 : 2) - (q.severity === 'high' ? 0 : q.severity === 'medium' ? 1 : 2))[0];
-				const why = l === 'good' || l === 'ok' ? '回流基本跟着走线' : worst ? ISSUE_TEXT[worst.kind]?.short ?? '' : r.ok ? '回流绕行偏多' : '无法分析';
-				const tag = CLASS_TAG[signalClass(r.net)];
-				return `<div class="rs-netrow${r.net === s.net ? ' rs-cur' : ''}" data-net="${esc(r.net)}" title="${esc(r.top ?? '')}"><span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]}</span><span class="rs-netname">${esc(r.net)}</span>${tag ? `<span class="rs-cls ${signalClass(r.net)}" title="${esc(tag.tip)}">${tag.text}</span>` : ''}<span class="rs-netwhy">${esc(why)}</span><span class="rs-netdl">${r.deltaLnH === undefined ? '' : `ΔL ${r.deltaLnH.toFixed(1)}`}</span></div>`;
-			}).join('')}</div>`;
-			html += `<div class="rs-boardfoot"><button class="rs-tgl${sc.show ? ' rs-on' : ''}" data-a="spots" title="在画布上标出所有网络的问题点"><span class="rs-sw"></span>画布上标出问题点</button><span class="rs-grow"></span>${sc.busy ? '' : '<button data-a="scan">↻ 重新体检</button>'}</div>`;
-		}
-		box.innerHTML = html;
-		box.querySelectorAll<HTMLElement>('[data-a="scan"]').forEach((b) => b.addEventListener('click', () => this.cb.onScan()));
-		box.querySelectorAll<HTMLElement>('[data-a="spots"]').forEach((b) => b.addEventListener('click', () => this.cb.onSpots(!this.state?.scan.show)));
-		box.querySelectorAll<HTMLElement>('.rs-netrow').forEach((el) => el.addEventListener('click', () => this.cb.onScanPick(el.dataset.net!)));
+		const sorted = [...rows].sort((p, q) => rank[lv(p)] - rank[lv(q)] || crank[signalClass(p.net)] - crank[signalClass(q.net)] || (q.high - p.high) || ((q.deltaLnH ?? -1) - (p.deltaLnH ?? -1)));
+		const sevRank = (x: { severity: 'high' | 'medium' | 'low' }): number => (x.severity === 'high' ? 0 : x.severity === 'medium' ? 1 : 2);
+		const list = this.b('list');
+		const top = list.scrollTop;
+		list.innerHTML = sorted.map((r) => {
+			const l = lv(r);
+			const worst = (r.spots ?? []).slice().sort((p, q) => sevRank(p) - sevRank(q))[0];
+			const why = l === 'good' || l === 'ok' ? '回流基本跟着走线' : worst ? ISSUE_TEXT[worst.kind]?.short ?? '' : r.ok ? '回流绕行偏多' : '无法分析';
+			const tag = CLASS_TAG[signalClass(r.net)];
+			const dl = r.deltaLnH === undefined ? '' : `<span class="rs-netdl${r.precise ? ' rs-precise' : ''}" title="${r.precise ? '已按控制条的精度重算' : '体检用较粗的网格估算，点开这条网络会精算'}">ΔL ${r.deltaLnH.toFixed(1)}</span>`;
+			return `<div class="rs-netrow${r.net === s.net ? ' rs-cur' : ''}" data-net="${esc(r.net)}" title="${esc(r.top ?? '')}"><span class="rs-chip" style="background:${VERDICT_COLOR[l]}">${VERDICT_LABEL[l]}</span><span class="rs-netname">${esc(r.net)}</span>${tag ? `<span class="rs-cls ${signalClass(r.net)}" title="${esc(tag.tip)}">${tag.text}</span>` : ''}<span class="rs-netwhy">${esc(why)}</span>${dl}</div>`;
+		}).join('');
+		list.scrollTop = top;
 	}
 
 	private renderVerdict(a: NetAnalysis | null): void {
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
+		const q = <T extends HTMLElement>(k: string): T => this.q<T>(k);
 		const v = verdict(a);
 		const pill = q('pill');
 		pill.textContent = v.label;
@@ -436,8 +636,7 @@ export class Hud {
 	}
 
 	private renderIssues(a: NetAnalysis | null): void {
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
-		const list = q('issues');
+		const list = this.q('issues');
 		if (!a || !a.ok) {
 			list.innerHTML = '';
 			list.hidden = true;
@@ -466,14 +665,10 @@ export class Hud {
 <div class="rs-iwhy">${esc(t?.why ?? iss.message)}</div>
 ${t ? `<div class="rs-ifix">${esc(t.fix)}</div>` : ''}</div></div>`;
 		}).join('');
-		list.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => el.addEventListener('click', (e) => {
-			e.stopPropagation();
-			this.cb.onIssue(a.issues[Number(el.dataset.i)]);
-		}));
 	}
 
 	private renderFix(s: HudState): void {
-		const q = <T extends HTMLElement>(k: string): T => this.el.querySelector(`[data-k="${k}"]`) as T;
+		const q = <T extends HTMLElement>(k: string): T => this.q<T>(k);
 		const fx = s.fix;
 		q('fixRow').hidden = !(s.analysis && (fx.available || fx.report || fx.busy));
 		const btn = q<HTMLButtonElement>('fix');
@@ -499,4 +694,21 @@ ${t ? `<div class="rs-ifix">${esc(t.fix)}</div>` : ''}</div></div>`;
 		q('fixPreview').hidden = !(r && r.fixes.length);
 		q('fixPreview').classList.toggle('rs-on', fx.preview);
 	}
+}
+
+function loadPos(): { x: number; y: number } | null {
+	try {
+		const v = JSON.parse(localStorage.getItem(POS_KEY) ?? 'null') as { x?: unknown; y?: unknown } | null;
+		return v && Number.isFinite(v.x) && Number.isFinite(v.y) ? { x: Number(v.x), y: Number(v.y) } : null;
+	}
+	catch {
+		return null;
+	}
+}
+
+function savePos(p: { x: number; y: number }): void {
+	try {
+		localStorage.setItem(POS_KEY, JSON.stringify({ x: Math.round(p.x), y: Math.round(p.y) }));
+	}
+	catch { /* 存不了就下次回到默认位置 */ }
 }

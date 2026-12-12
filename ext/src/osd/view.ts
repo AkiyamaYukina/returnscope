@@ -93,9 +93,19 @@ export class PcbView {
 	}
 
 	private async project(x: number, y: number): Promise<Point | null> {
-		const r = await this.bus.rpcCall('getMousePosition', { x, y });
-		const m = r?.message as Point | undefined;
-		return m && Number.isFinite(m.x) && Number.isFinite(m.y) ? { x: m.x, y: m.y } : null;
+		// 服务正常时按微任务返回（同一帧内）；页面卡死或服务改版不回应时 300 ms 后放弃，免得叠加层一直等
+		let timer = 0;
+		const timeout = new Promise<undefined>((res) => {
+			timer = setTimeout(() => res(undefined), 300) as unknown as number;
+		});
+		try {
+			const r = await Promise.race([this.bus.rpcCall('getMousePosition', { x, y }), timeout]);
+			const m = r?.message as Point | undefined;
+			return m && Number.isFinite(m.x) && Number.isFinite(m.y) ? { x: m.x, y: m.y } : null;
+		}
+		finally {
+			clearTimeout(timer);
+		}
 	}
 
 	/** 当前视图变换；服务不可用时返回 null */

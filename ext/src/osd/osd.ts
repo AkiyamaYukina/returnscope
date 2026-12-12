@@ -4,21 +4,31 @@
  *     平滑彩色热力图 + 流动的流线，不写工程、不切图层、不占撤销记录，可以边看边布线
  *   - 彩色图（image.ts）：文档层上的一张彩色热力图图片，由编辑器渲染；查看期间当前层是文档层
  *   - 等值区（native.ts）：顶层装配层上的单色嵌套等值区域，由编辑器渲染；不改变当前层
- * 叠加方式依赖编辑器内部的坐标换算服务；不可用时（编辑器改版）自动改用彩色图。
+ * 叠加方式依赖编辑器内部的坐标换算服务；暂时连不上时提示并自动重试，不会自己换成彩色图（彩色图要往工程里写图片）。
+ *
+ * 并发约定：开、关、切换显示方式串行执行（serial）；每次开或关都换一个会话编号 sid，
+ * 异步操作回来后核对会话、板子版本、网络与频率，过期的结果直接丢弃。修复建议与全板体检各有自己的序号，可被新的请求取代或中途停下。
  */
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import { Engine } from '../panel/engine.ts';
+import { scanRowOf } from '../panel/engine-core.ts';
 import { extractBoard, readSelection, locate } from '../panel/extract.ts';
 import { FREQS, FREQ_LABEL } from '../shared/viz.ts';
 import { NativeLayer } from './native.ts';
 import { ImageLayer } from './image.ts';
 import { Overlay } from './overlay.ts';
 import { PcbView } from './view.ts';
-import { Hud, type HudState, type OsdMode } from './hud.ts';
+import { Hud, type HudCallbacks, type HudState, type OsdMode } from './hud.ts';
 
 const EVT_SELECT = 'returnscope-osd-select';
 const EVT_CHANGE = 'returnscope-osd-change';
+const EVT_TAB = 'returnscope-osd-tab';
+const MODE_NAME: Record<OsdMode, string> = { overlay: '叠加', color: '彩色图', bands: '等值区' };
+const NO_OVERLAY = '画布叠加暂时连不上编辑器画布，正在自动重试；也可以在 ⚙ 显示设置里改用"彩色图"';
+const HINT_PICK = '在画布上点选一条走线，这里会显示它的回流路径';
+/** 分析结果缓存上限（按板子版本、网络、频率） */
+const CACHE_MAX = 24;
 
 export interface OsdOptions {
 	/** 打开详细面板（独立窗口）的回调；开发调试时可不提供 */
@@ -26,8 +36,9 @@ export interface OsdOptions {
 	maxNodes?: number;
 }
 
-/** 当前可见的 PCB 编辑区（只用来摆放控制条） */
+/** 当前可见的 PCB 编辑区（摆放控制条、判断叠加层是否挂对了画布） */
 function findPcbFrame(): HTMLIFrameElement | null {
+	if (typeof document === 'undefined') return null;
 	const frames = Array.from(document.querySelectorAll('iframe')).filter((f) => {
 		if (!/entry=pcb/.test(f.src)) return false;
 		const r = f.getBoundingClientRect();
@@ -36,16 +47,73 @@ function findPcbFrame(): HTMLIFrameElement | null {
 	return frames[0] ?? null;
 }
 
+/** 板子几何的指纹：没有真正改动（例如只改了位号、文字）时不必重算，体检结果也不算过时 */
+export function boardSignature(b: BoardModel): string {
+	let h = 2166136261;
+	const num = (v: number): void => {
+		h = Math.imul(h ^ (Math.round((Number.isFinite(v) ? v : 0) * 1e4) | 0), 16777619);
+	};
+	const str = (s: string): void => {
+		for (let k = 0; k < s.length; k++) h = Math.imul(h ^ s.charCodeAt(k), 16777619);
+		num(s.length);
+	};
+	const ring = (r: number[]): void => {
+		num(r.length);
+		for (const v of r) num(v);
+	};
+	for (const c of b.stackup.copper) {
+		num(c.id);
+		num(c.z);
+		num(c.thickness);
+	}
+	for (const t of b.tracks) {
+		str(t.net);
+		num(t.layer);
+		num(t.x1);
+		num(t.y1);
+		num(t.x2);
+		num(t.y2);
+		num(t.width);
+	}
+	for (const v of b.vias) {
+		str(v.net);
+		num(v.x);
+		num(v.y);
+		num(v.diameter);
+		num(v.drill);
+	}
+	for (const p of b.pads) {
+		str(p.net);
+		num(p.layer);
+		ring(p.shape);
+	}
+	for (const a of b.areas) {
+		str(a.net);
+		num(a.layer);
+		str(a.kind);
+		for (const r of a.regions) {
+			ring(r.outer);
+			for (const hole of r.holes) ring(hole);
+		}
+	}
+	for (const r of b.outline) ring(r.outer);
+	return `${b.tracks.length}|${b.vias.length}|${b.pads.length}|${b.areas.length}|${(h >>> 0).toString(16)}`;
+}
+
 export class Osd {
 	enabled = false;
 	readonly native = new NativeLayer();
 	readonly image = new ImageLayer();
 	private overlay: Overlay | null = null;
 	private hud: Hud | null = null;
-	private switching: Promise<void> = Promise.resolve();
+	/** 开、关、切换显示方式的串行队列 */
+	private ops: Promise<unknown> = Promise.resolve();
+	/** 会话编号：每次开、关都 +1 */
+	private sid = 0;
 	private engine: Engine | null = null;
 	private opts: OsdOptions;
 	private board: BoardModel | null = null;
+	private boardSig = '';
 	private nets: string[] = [];
 	private planeNets = new Set<string>();
 	private version = 0;
@@ -56,19 +124,56 @@ export class Osd {
 	private timers: number[] = [];
 	private reloadTimer = 0;
 	private lastEvent = 0;
-	state: HudState = { net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', drawInfo: '', fix: { available: false, busy: false, report: null, preview: false }, scan: { busy: false, done: 0, total: 0, current: '', rows: null, show: true, stale: false } };
+	/** 最近一次读到的画布选中网络：轮询只在选中真的变了时才切换 */
+	private lastSel = '';
+	/** 开启时所在的 PCB 文档 */
+	private docId = '';
+	private beating = false;
+	/** 叠加层重新挂接的退避 */
+	private attachAt = 0;
+	private attachDelay = 1000;
+	private fixSeq = 0;
+	private scanSeq = 0;
+	private notices = new Map<string, string>();
+	state: HudState = {
+		net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false,
+		message: '', notice: '', boardWarn: '', drawInfo: '',
+		fix: { available: false, busy: false, report: null, preview: false },
+		scan: { busy: false, done: 0, total: 0, current: '', rows: null, show: true, stale: false },
+	};
 
 	constructor(opts: OsdOptions = {}) {
 		this.opts = opts;
 	}
 
-	async enable(): Promise<{ ok: boolean; reason?: string }> {
-		if (this.enabled) return { ok: true };
-		const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
-		if (!doc || Number(doc.documentType) !== 3) return { ok: false, reason: '请先打开并切换到一个 PCB 文档' };
-		this.engine ??= new Engine(true);
-		await this.beginRenderer(this.state.mode);
-		this.hud = new Hud({
+	/** 串行执行：前一个操作失败也不影响后一个 */
+	private serial<T>(fn: () => Promise<T>): Promise<T> {
+		const run = this.ops.then(fn, fn);
+		this.ops = run.then(() => undefined, () => undefined);
+		return run;
+	}
+
+	enable(): Promise<{ ok: boolean; reason?: string }> {
+		return this.serial(() => this.doEnable());
+	}
+
+	disable(): Promise<void> {
+		return this.serial(() => this.doDisable());
+	}
+
+	/** 开/关：在队列里按执行那一刻的状态决定，连点两次就是开了又关 */
+	toggle(): Promise<{ ok: boolean; reason?: string }> {
+		return this.serial(async () => {
+			if (this.enabled) {
+				await this.doDisable();
+				return { ok: true };
+			}
+			return this.doEnable();
+		});
+	}
+
+	private callbacks(): HudCallbacks {
+		return {
 			onFreq: (i) => {
 				this.state.freqIdx = i;
 				this.clearFix();
@@ -81,6 +186,7 @@ export class Osd {
 			},
 			onFix: () => void this.suggestFixes(),
 			onScan: () => void this.checkBoard(),
+			onScanStop: () => this.stopScan(),
 			onScanPick: (net) => void this.pickNet(net),
 			onSpots: (on) => {
 				this.state.scan.show = on;
@@ -92,7 +198,7 @@ export class Osd {
 				this.render();
 				void this.draw();
 			},
-			onTransparency: (v) => {
+			onTransparency: (v, commit) => {
 				this.state.transparency = v;
 				if (this.state.mode === 'overlay') {
 					if (this.overlay) {
@@ -100,8 +206,9 @@ export class Osd {
 						this.overlay.invalidate();
 					}
 				}
-				else void (this.state.mode === 'color' ? this.image.setTransparency(v) : this.native.setTransparency(v));
-				this.render();
+				// 彩色图、等值区要改宿主图层属性，拖动过程中不发，松手再改
+				else if (commit) void (this.state.mode === 'color' ? this.image.setTransparency(v) : this.native.setTransparency(v)).catch(() => undefined);
+				if (commit) this.render();
 			},
 			onAnimate: (on) => {
 				this.state.animate = on;
@@ -117,53 +224,108 @@ export class Osd {
 				void this.draw();
 			},
 			onIssue: (iss) => void this.gotoIssue(iss),
-			onRefresh: () => void this.reload(true),
+			onRefresh: () => void this.reload(true, true),
 			onPanel: () => this.opts.openPanel?.(),
 			onClose: () => void this.disable(),
-		});
-		try {
-			const frame = typeof document !== 'undefined' ? findPcbFrame() : null;
-			this.hud.mount(frame?.parentElement ?? document.body, frame ? frame.getBoundingClientRect() : new DOMRect(260, 90, 800, 600));
-		}
-		catch { /* 没有控制条也能用：跟随选中照常工作 */ }
+		};
+	}
+
+	private async doEnable(): Promise<{ ok: boolean; reason?: string }> {
+		if (this.enabled) return { ok: true };
+		const doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+		if (!doc || Number(doc.documentType) !== 3) return { ok: false, reason: '请先打开并切换到一个 PCB 文档' };
+		const sid = ++this.sid;
 		this.enabled = true;
+		this.docId = docIdOf(doc);
+		this.engine ??= new Engine(true);
+		// 重新开启：上一次的网络与分析可能已过时，从头来（板子没变时下面读板会沿用缓存）
+		this.busy = false;
+		this.queued = false;
+		this.notices.clear();
+		this.state.notice = '';
+		this.state.boardWarn = '';
+		this.resetNet();
+		this.mountHud();
+		try {
+			await this.beginRenderer(this.state.mode, sid);
+		}
+		catch (e) {
+			this.setNotice('mode', `${MODE_NAME[this.state.mode]}显示开启失败：${(e as Error).message}`);
+		}
+		if (sid !== this.sid) return { ok: true };
 		this.bindHostEvents();
-		// 叠加方式：刷新绘制读数；PCB 页面被重建（关闭重开文档等）时重新挂接
-		this.timers.push(window.setInterval(() => {
-			if (!this.enabled || this.state.mode !== 'overlay' || document.hidden) return;
-			if (this.overlay && !this.overlay.alive) void this.reattachOverlay();
-			if (this.analysis) {
-				this.state.drawInfo = this.overlayInfo();
-				this.render();
-			}
-		}, 1000));
+		this.timers.push(window.setInterval(() => void this.heartbeat(), 1000));
 		this.render();
 		await this.reload(false);
+		if (sid !== this.sid) return { ok: true };
 		const sel = await readSelection();
+		if (sid !== this.sid) return { ok: true };
+		this.lastSel = sel.net ?? '';
 		if (sel.net) await this.selectNet(sel.net);
-		else this.setMessage('在画布上点选一条走线，这里会显示它的回流路径');
+		if (sid === this.sid && !this.state.net) this.setMessage(HINT_PICK);
 		return { ok: true };
 	}
 
-	async disable(): Promise<void> {
+	private async doDisable(): Promise<void> {
 		if (!this.enabled) return;
 		this.enabled = false;
+		this.sid++;
+		this.fixSeq++;
+		this.scanSeq++;
 		for (const t of this.timers) clearInterval(t);
 		this.timers = [];
 		clearTimeout(this.reloadTimer);
-		for (const id of [EVT_SELECT, EVT_CHANGE]) {
+		for (const [api, id] of [['pcb', EVT_SELECT], ['pcb', EVT_CHANGE], ['dmt', EVT_TAB]] as const) {
 			try {
-				eda.pcb_Event.removeEventListener(id);
+				if (api === 'pcb') eda.pcb_Event.removeEventListener(id);
+				else eda.dmt_Event.removeEventListener(id);
 			}
 			catch { /* ignore */ }
 		}
 		this.hud?.unmount();
 		this.hud = null;
-		await this.switching;
 		this.overlay?.unmount();
 		this.overlay = null;
-		await this.native.end();
-		await this.image.end();
+		// 收尾不能因为宿主接口出错而中断，否则会留下半开的状态
+		for (const end of [() => this.native.end(), () => this.image.end()]) {
+			try {
+				await end();
+			}
+			catch { /* ignore */ }
+		}
+		this.engine?.dispose();
+		this.engine = null;
+		this.board = null;
+		this.boardSig = '';
+		this.cache.clear();
+		this.state.busy = false;
+		this.state.fix.busy = false;
+		this.state.scan.busy = false;
+		if (this.state.scan.rows) this.state.scan.stale = true;
+	}
+
+	private mountHud(): void {
+		this.hud ??= new Hud(this.callbacks());
+		try {
+			const frame = findPcbFrame();
+			this.hud.mount(frame?.parentElement ?? document.body, frame ? frame.getBoundingClientRect() : new DOMRect(260, 90, 800, 600));
+		}
+		catch { /* 没有控制条也能用：跟随选中照常工作 */ }
+	}
+
+	private resetNet(): void {
+		this.analysis = null;
+		this.state.analysis = null;
+		this.state.net = '';
+		this.state.message = '';
+		this.clearFix();
+	}
+
+	private setNotice(key: string, text: string): void {
+		if (text) this.notices.set(key, text);
+		else this.notices.delete(key);
+		this.state.notice = [...this.notices.values()].join('；');
+		this.render();
 	}
 
 	private overlayInfo(): string {
@@ -171,44 +333,114 @@ export class Osd {
 		return s ? `叠加 · ${s.ms.toFixed(1)} ms/次 · ${s.fps.toFixed(0)} 次/秒` : '';
 	}
 
+	/**
+	 * 每秒一次：控制条被宿主页面带走了就重新挂上；换了 PCB 文档就重新读板；
+	 * 叠加方式下画布被重建或换了标签页就重新挂接叠加层（失败按 1、2、4、8 秒退避重试）
+	 */
+	private async heartbeat(): Promise<void> {
+		if (!this.enabled || this.beating || document.hidden) return;
+		this.beating = true;
+		const sid = this.sid;
+		try {
+			const frame = findPcbFrame();
+			if (this.hud && (!this.hud.el.isConnected || (frame && this.hud.el.parentElement === document.body))) this.mountHud();
+			await this.checkDocument(sid);
+			if (sid !== this.sid) return;
+			if (this.state.mode === 'overlay') {
+				const wrongFrame = !!(this.overlay && frame && this.overlay.frame !== frame);
+				if ((!this.overlay?.alive || wrongFrame) && Date.now() >= this.attachAt) await this.tryAttach(sid);
+				if (sid !== this.sid) return;
+				if (this.analysis) this.state.drawInfo = this.overlayInfo();
+			}
+			this.render();
+		}
+		catch { /* 下一秒再试 */ }
+		finally {
+			this.beating = false;
+		}
+	}
+
+	/** 当前文档换成了另一块 PCB：重新读板，网络与体检都从头来；不在 PCB 上时什么也不做（叠加层自己会隐藏） */
+	private async checkDocument(sid: number): Promise<void> {
+		let doc: Awaited<ReturnType<typeof eda.dmt_SelectControl.getCurrentDocumentInfo>>;
+		try {
+			doc = await eda.dmt_SelectControl.getCurrentDocumentInfo();
+		}
+		catch {
+			return;
+		}
+		if (sid !== this.sid || !doc || Number(doc.documentType) !== 3) return;
+		const id = docIdOf(doc);
+		if (!id || id === this.docId) return;
+		this.docId = id;
+		this.scanSeq++;
+		this.state.scan = { busy: false, done: 0, total: 0, current: '', rows: null, show: this.state.scan.show, stale: false };
+		this.resetNet();
+		this.boardSig = '';
+		this.overlay?.set(null, 0);
+		this.pushSpots();
+		await this.reload(false);
+		if (sid !== this.sid) return;
+		const sel = await readSelection();
+		if (sid !== this.sid) return;
+		this.lastSel = sel.net ?? '';
+		if (sel.net) await this.selectNet(sel.net);
+		if (sid === this.sid && !this.state.net) this.setMessage(HINT_PICK);
+	}
+
 	private async endRenderer(mode: OsdMode): Promise<void> {
 		if (mode === 'overlay') {
 			this.overlay?.unmount();
 			this.overlay = null;
+			this.setNotice('overlay', '');
 		}
 		else if (mode === 'color') await this.image.end();
 		else await this.native.end();
 	}
 
-	/** 挂接画布叠加层；找不到编辑器的坐标换算服务时返回 false */
-	private async attachOverlay(): Promise<boolean> {
+	/** 建一个挂在当前 PCB 画布上的叠加层；找不到编辑器的坐标换算服务时返回 null */
+	private async createOverlay(): Promise<Overlay | null> {
 		const view = PcbView.find();
-		if (!view || !(await view.transform())) return false;
-		this.overlay = new Overlay(view);
-		this.overlay.opacity = 1 - this.state.transparency / 100;
-		this.overlay.animate = this.state.animate;
-		this.overlay.mount();
-		this.overlay.set(this.shown(), this.state.plane);
-		this.overlay.setFixes(this.state.fix.report?.fixes ?? null);
-		this.overlay.setLabels(this.overlayLabels());
-		this.pushSpots();
-		return true;
+		if (!view || !(await view.transform())) return null;
+		const ov = new Overlay(view);
+		ov.opacity = 1 - this.state.transparency / 100;
+		ov.animate = this.state.animate;
+		ov.mount();
+		return ov;
 	}
 
-	private async reattachOverlay(): Promise<void> {
+	/** 重新挂接叠加层；失败则提示并安排退避重试（不自动换成彩色图） */
+	private async tryAttach(sid: number): Promise<boolean> {
 		this.overlay?.unmount();
 		this.overlay = null;
-		if (!(await this.attachOverlay())) this.setMessage('画布叠加暂时不可用，可切换到"彩色图"');
+		const ov = await this.createOverlay();
+		if (sid !== this.sid || !this.enabled || this.state.mode !== 'overlay' || this.overlay) {
+			// 等的这段时间里关掉了、换了显示方式，或别处已经挂好：这个用不上
+			ov?.unmount();
+			return false;
+		}
+		if (ov) {
+			this.overlay = ov;
+			ov.set(this.shown(), this.state.plane);
+			ov.setFixes(this.state.fix.report?.fixes ?? null);
+			ov.setLabels(this.overlayLabels());
+			this.pushSpots();
+			this.attachAt = 0;
+			this.attachDelay = 1000;
+			this.setNotice('overlay', '');
+			return true;
+		}
+		this.attachAt = Date.now() + this.attachDelay;
+		this.attachDelay = Math.min(8000, this.attachDelay * 2);
+		this.setNotice('overlay', NO_OVERLAY);
+		return false;
 	}
 
-	private async beginRenderer(mode: OsdMode): Promise<void> {
+	private async beginRenderer(mode: OsdMode, sid: number): Promise<void> {
 		if (mode === 'overlay') {
-			if (await this.attachOverlay()) return;
-			// 编辑器改版、内部服务不可用：退回彩色图
-			this.state.mode = 'color';
-			this.state.transparency = 20;
-			this.state.message = '当前编辑器版本不支持画布叠加，已改用"彩色图"显示';
-			await this.beginRenderer('color');
+			this.attachAt = 0;
+			this.attachDelay = 1000;
+			await this.tryAttach(sid);
 		}
 		else if (mode === 'color') {
 			this.image.transparency = this.state.transparency;
@@ -220,27 +452,41 @@ export class Osd {
 		}
 	}
 
-	/** 切换显示方式：先收掉当前的，再开另一种并重画 */
+	/** 切换显示方式：先收掉当前的，再开另一种并重画；开不起来就回到原来的方式 */
 	setMode(mode: OsdMode): Promise<void> {
-		this.switching = this.switching.then(async () => {
+		return this.serial(async () => {
 			if (!this.enabled || mode === this.state.mode) return;
-			await this.endRenderer(this.state.mode);
+			const sid = this.sid;
+			const prev = this.state.mode;
+			const prevT = this.state.transparency;
+			try {
+				await this.endRenderer(prev);
+			}
+			catch { /* 收不干净也继续 */ }
 			this.state.mode = mode;
 			// 各方式的图层不同，透明度各用合适的默认值
 			this.state.transparency = mode === 'overlay' ? 25 : mode === 'color' ? 20 : 45;
-			await this.beginRenderer(mode);
+			this.setNotice('mode', '');
+			try {
+				await this.beginRenderer(mode, sid);
+			}
+			catch (e) {
+				try {
+					await this.endRenderer(mode);
+				}
+				catch { /* ignore */ }
+				this.state.mode = prev;
+				this.state.transparency = prevT;
+				try {
+					await this.beginRenderer(prev, sid);
+				}
+				catch { /* ignore */ }
+				this.setNotice('mode', `切换到"${MODE_NAME[mode]}"失败：${(e as Error).message}`);
+			}
+			if (sid !== this.sid) return;
 			this.render();
 			await this.draw();
 		});
-		return this.switching;
-	}
-
-	async toggle(): Promise<{ ok: boolean; reason?: string }> {
-		if (this.enabled) {
-			await this.disable();
-			return { ok: true };
-		}
-		return this.enable();
 	}
 
 	/** 由自己画图引起的图元变化不算"用户改板" */
@@ -256,26 +502,41 @@ export class Osd {
 	}
 
 	private bindHostEvents(): void {
+		const sid = this.sid;
 		try {
 			if (eda.pcb_Event.isEventListenerAlreadyExist(EVT_SELECT)) eda.pcb_Event.removeEventListener(EVT_SELECT);
 			eda.pcb_Event.addMouseEventListener(EVT_SELECT, 'selected' as EPCB_MouseEventType, (_t, props) => {
+				if (sid !== this.sid) return;
 				this.lastEvent = Date.now();
 				const net = Array.isArray(props) ? props.find((p) => p?.net)?.net : undefined;
+				this.lastSel = net ?? '';
 				if (net) void this.selectNet(net);
 			});
 			if (eda.pcb_Event.isEventListenerAlreadyExist(EVT_CHANGE)) eda.pcb_Event.removeEventListener(EVT_CHANGE);
 			eda.pcb_Event.addPrimitiveEventListener(EVT_CHANGE, 'all', (_t, props) => {
-				if (this.isOwnChange(props)) return;
+				if (sid !== this.sid || this.isOwnChange(props)) return;
 				clearTimeout(this.reloadTimer);
 				this.reloadTimer = window.setTimeout(() => void this.reload(true), 1200);
 			});
 		}
 		catch { /* 事件接口不可用时靠下面的轮询 */ }
-		// 兜底：轮询选中（事件接口为 BETA）；窗口在后台时不查
+		try {
+			// 标签页切换（BETA 接口）：立即检查一次，不等下一次心跳
+			if (eda.dmt_Event.isEventListenerAlreadyExist(EVT_TAB)) eda.dmt_Event.removeEventListener(EVT_TAB);
+			eda.dmt_Event.addEditorTabEventListener(EVT_TAB, 'all', () => {
+				if (sid === this.sid) window.setTimeout(() => void this.heartbeat(), 300);
+			});
+		}
+		catch { /* 没有这个接口：靠每秒的心跳 */ }
+		// 兜底：轮询选中（事件接口为 BETA）。只在画布上的选中真的变了时才切换，
+		// 否则会把用户从体检列表点开的网络又抢回画布上选着的那条；窗口在后台时不查
 		this.timers.push(window.setInterval(async () => {
-			if (!this.enabled || this.busy || document.hidden || Date.now() - this.lastEvent < 4000) return;
+			if (!this.enabled || sid !== this.sid || this.busy || document.hidden || Date.now() - this.lastEvent < 4000) return;
 			const sel = await readSelection();
-			if (sel.net) void this.selectNet(sel.net);
+			const net = sel.net ?? '';
+			if (sid !== this.sid || net === this.lastSel) return;
+			this.lastSel = net;
+			if (net) void this.selectNet(net);
 		}, 2000));
 	}
 
@@ -288,32 +549,59 @@ export class Osd {
 		this.hud?.update(this.state);
 	}
 
-	/** 重新读取 PCB；keepNet=true 时保留当前网络并重算 */
-	async reload(keepNet: boolean): Promise<void> {
+	private remember(key: string, a: NetAnalysis): void {
+		this.cache.delete(key);
+		this.cache.set(key, a);
+		while (this.cache.size > CACHE_MAX) this.cache.delete(this.cache.keys().next().value as string);
+	}
+
+	/**
+	 * 重新读取 PCB。几何没变（只改了位号、文字等）时沿用分析缓存与体检结果；
+	 * keepNet=true 时板子变了就重算当前网络。explicit：用户手动点的，板子没变也提示一声
+	 */
+	async reload(keepNet: boolean, explicit = false): Promise<void> {
 		if (!this.enabled || !this.engine) return;
+		const sid = this.sid;
+		const engine = this.engine;
 		this.state.busy = true;
 		this.render();
+		let changed = false;
 		try {
 			const r = await extractBoard();
-			// 叠加图形自己不参与分析：它在装配层上，本来就不在铜层数据里
+			if (sid !== this.sid) return;
 			this.board = r.board;
-			this.version++;
-			this.cache.clear();
-			this.nets = await this.engine.setBoard(r.board);
-			this.clearFix();
-			// 板子改了：体检结果保留（问题点位置基本不变），提示可能过时
-			if (this.state.scan.rows && !this.state.scan.busy) this.state.scan.stale = true;
 			this.planeNets = new Set(r.board.areas.map((a) => a.net));
-			if (r.warnings.length) this.state.message = `⚠ ${r.warnings.join('；')}`;
+			this.state.boardWarn = r.warnings.join('；');
+			this.setNotice('read', '');
+			const sig = boardSignature(r.board);
+			if (sig !== this.boardSig) {
+				changed = true;
+				this.boardSig = sig;
+				this.version++;
+				this.cache.clear();
+				// 体检还在跑：停下，已算完的保留并标为可能过时
+				if (this.state.scan.busy) this.scanSeq++;
+				if (this.state.scan.rows) {
+					this.state.scan.busy = false;
+					this.state.scan.stale = true;
+				}
+				this.nets = await engine.setBoard(r.board);
+				if (sid !== this.sid) return;
+				this.clearFix();
+			}
+			else if (explicit) this.state.message = '板子没有变化，结果已是最新';
 		}
 		catch (e) {
-			this.state.message = `读取 PCB 失败：${(e as Error).message}`;
+			if (sid === this.sid && (e as Error).message !== 'engine-disposed') this.setNotice('read', `读取 PCB 失败：${(e as Error).message}`);
 		}
 		finally {
-			this.state.busy = false;
-			this.render();
+			if (sid === this.sid) {
+				this.state.busy = this.busy;
+				this.render();
+			}
 		}
-		if (keepNet && this.state.net) await this.analyze();
+		if (sid !== this.sid) return;
+		if (keepNet && changed && this.state.net) await this.analyze();
 	}
 
 	selectNet(net: string): Promise<void> {
@@ -334,9 +622,11 @@ export class Osd {
 			this.queued = true;
 			return;
 		}
+		const sid = this.sid;
 		const net = this.state.net;
 		const fi = this.state.freqIdx;
-		const key = `${this.version}|${net}|${fi}`;
+		const ver = this.version;
+		const key = `${ver}|${net}|${fi}`;
 		let a = this.cache.get(key);
 		if (!a) {
 			this.busy = true;
@@ -344,16 +634,20 @@ export class Osd {
 			this.render();
 			try {
 				a = await this.engine.analyze(net, { freq: FREQS[fi], maxNodes: this.opts.maxNodes ?? 128 });
-				this.cache.set(key, a);
+				if (ver === this.version) this.remember(key, a);
 			}
 			catch (e) {
-				this.state.message = `分析失败：${(e as Error).message}`;
+				if (sid === this.sid && (e as Error).message !== 'engine-disposed') this.state.message = `分析失败：${(e as Error).message}`;
 			}
 			finally {
-				this.busy = false;
-				this.state.busy = false;
+				if (sid === this.sid) {
+					this.busy = false;
+					this.state.busy = false;
+				}
 			}
-			if (this.queued) {
+			if (sid !== this.sid) return;
+			// 算的过程中换了网络、频率或板子：以最新的为准再算一次
+			if (this.queued || net !== this.state.net || fi !== this.state.freqIdx || ver !== this.version) {
 				this.queued = false;
 				void this.analyze();
 				return;
@@ -378,43 +672,69 @@ export class Osd {
 		if (!a.ok) this.state.message = a.warnings[0] ?? a.issues[0]?.message ?? '该网络无法求解';
 		else if (a.warnings.some((w) => !w.startsWith('网格'))) this.state.message = `⚠ ${a.warnings.find((w) => !w.startsWith('网格'))}`;
 		else this.state.message = '';
+		this.refineScanRow(a, ver);
 		this.render();
 		await this.draw();
 	}
 
-	/** 全板体检：在后台逐网络计算（约几十秒），问题点标到画布上，控制条列出最差的网络 */
+	/**
+	 * 体检用较粗的网格（80 节点）算得快；控制条按 128 节点精算。看过的网络把精算结果写回体检行，
+	 * 免得同一条网络在列表和卡片上显示两个不同的 ΔL
+	 */
+	private refineScanRow(a: NetAnalysis, ver: number): void {
+		const sc = this.state.scan;
+		if (Number.isFinite(a.freq) || ver !== this.version || sc.stale || !sc.rows) return;
+		const k = sc.rows.findIndex((r) => r.net === a.net);
+		if (k < 0) return;
+		sc.rows[k] = { ...scanRowOf(a.net, a, sc.rows[k].ms), precise: true };
+		this.pushSpots();
+	}
+
+	/** 全板体检：逐网络在后台计算（约几十秒，可随时停），问题点标到画布上，控制条列出最差的网络 */
 	async checkBoard(): Promise<void> {
-		if (!this.engine || this.state.scan.busy) return;
+		if (!this.enabled || !this.engine || this.state.scan.busy) return;
 		if (!this.board) await this.reload(false);
-		if (!this.board) return;
+		if (!this.board || !this.engine) return;
+		const engine = this.engine;
+		const seq = ++this.scanSeq;
 		const version = this.version;
+		const sid = this.sid;
+		const live = (): boolean => seq === this.scanSeq && version === this.version && sid === this.sid && this.enabled;
 		this.state.scan = { busy: true, done: 0, total: this.nets.length, current: '', rows: [], show: this.state.scan.show, stale: false };
 		this.hud?.toggle('board', true);
 		this.render();
 		let last = 0;
 		try {
-			const rows = await this.engine.scan({ freq: Infinity, maxNodes: 80 }, (done, total, net, row) => {
-				if (version !== this.version || !this.enabled) return;
+			await engine.scan({ freq: Infinity, maxNodes: 80 }, (done, total, net, row) => {
+				if (!live()) return;
 				const sc = this.state.scan;
 				sc.done = done;
 				sc.total = total;
 				sc.current = net;
-				if (row) sc.rows!.push(row);
+				sc.rows!.push(row);
 				const now = performance.now();
 				if (now - last > 300) {
 					last = now;
 					this.pushSpots();
 					this.render();
 				}
-			});
-			if (version === this.version) this.state.scan.rows = rows;
+			}, this.nets, () => !live());
 		}
 		catch (e) {
-			this.state.message = `全板体检失败：${(e as Error).message}`;
+			if (live() && (e as Error).message !== 'engine-disposed') this.state.message = `全板体检失败：${(e as Error).message}`;
 		}
-		finally {
-			this.state.scan.busy = false;
-		}
+		// 被"停止"、板子改动或新的体检取代：那一方已经收尾，这里不碰它的状态
+		if (seq !== this.scanSeq || sid !== this.sid) return;
+		this.state.scan.busy = false;
+		this.pushSpots();
+		this.render();
+	}
+
+	/** 停止体检：已经算完的网络保留 */
+	private stopScan(): void {
+		if (!this.state.scan.busy) return;
+		this.scanSeq++;
+		this.state.scan.busy = false;
 		this.pushSpots();
 		this.render();
 	}
@@ -441,30 +761,35 @@ export class Osd {
 	}
 
 	private clearFix(): void {
+		this.fixSeq++;
 		this.state.fix = { available: false, busy: false, report: null, preview: false };
 		this.overlay?.setFixes(null);
 	}
 
 	/** 修复建议：后台搜索补电容/缝合过孔的位置并复算 ΔL，结果以虚影显示，可预览修复后的回流分布（不改工程） */
 	async suggestFixes(): Promise<void> {
-		if (!this.engine || !this.state.net || this.state.fix.busy) return;
+		if (!this.enabled || !this.engine || !this.state.net || this.state.fix.busy) return;
+		const seq = ++this.fixSeq;
+		const sid = this.sid;
 		const net = this.state.net;
 		const fi = this.state.freqIdx;
+		const ver = this.version;
 		this.state.fix.busy = true;
 		this.render();
 		try {
 			const report = await this.engine.optimize(net, { freq: FREQS[fi], maxNodes: this.opts.maxNodes ?? 128 });
-			if (this.state.net !== net || this.state.freqIdx !== fi) return;
+			if (seq !== this.fixSeq || sid !== this.sid || ver !== this.version || this.state.net !== net || this.state.freqIdx !== fi) return;
 			this.state.fix.report = report;
 			this.state.fix.preview = report.fixes.length > 0;
 		}
 		catch (e) {
-			this.state.message = `修复建议失败：${(e as Error).message}`;
+			if (seq === this.fixSeq && sid === this.sid && (e as Error).message !== 'engine-disposed') this.state.message = `修复建议失败：${(e as Error).message}`;
 		}
 		finally {
-			this.state.fix.busy = false;
+			// 只有最新的一次请求能清"正在找"：被换网络/换频率取代的旧请求结束时不碰新请求的状态
+			if (seq === this.fixSeq) this.state.fix.busy = false;
 		}
-		await this.draw();
+		if (seq === this.fixSeq && sid === this.sid) await this.draw();
 	}
 
 	/** 叠加层上的说明：哪层铜、什么频率、是否在预览修复后 */
@@ -489,25 +814,40 @@ export class Osd {
 	/** 把当前分析结果画到 PCB 上 */
 	private async draw(): Promise<void> {
 		if (!this.enabled) return;
+		const sid = this.sid;
 		const a = this.shown();
-		if (this.state.mode === 'overlay') {
-			this.overlay?.set(a, this.state.plane);
-			this.overlay?.setFixes(this.state.fix.report?.fixes ?? null);
-			this.overlay?.setLabels(this.overlayLabels());
-			this.state.drawInfo = this.analysis ? this.overlayInfo() : '';
+		try {
+			if (this.state.mode === 'overlay') {
+				this.overlay?.set(a, this.state.plane);
+				this.overlay?.setFixes(this.state.fix.report?.fixes ?? null);
+				this.overlay?.setLabels(this.overlayLabels());
+				this.state.drawInfo = this.analysis ? this.overlayInfo() : '';
+			}
+			else if (this.state.mode === 'color') {
+				const s = await this.image.show(a, this.state.plane);
+				this.state.drawInfo = this.analysis && s.width ? `${s.width}×${s.height} · ${s.kb} KB · ${s.ms.toFixed(0)} ms` : '';
+			}
+			else {
+				const s = await this.native.show(a, this.state.plane);
+				this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
+			}
+			this.notices.delete('draw');
 		}
-		else if (this.state.mode === 'color') {
-			const s = await this.image.show(a, this.state.plane);
-			this.state.drawInfo = this.analysis && s.width ? `${s.width}×${s.height} · ${s.kb} KB · ${s.ms.toFixed(0)} ms` : '';
+		catch (e) {
+			if (sid === this.sid) this.notices.set('draw', `画到 PCB 上失败：${(e as Error).message}`);
 		}
-		else {
-			const s = await this.native.show(a, this.state.plane);
-			this.state.drawInfo = this.analysis ? `${s.polygons} 个图形 · ${s.ms.toFixed(0)} ms` : '';
-		}
+		if (sid !== this.sid) return;
+		this.state.notice = [...this.notices.values()].join('；');
 		this.render();
 	}
 
 	private async gotoIssue(iss: Issue): Promise<void> {
 		await locate(iss.x, iss.y, 4, iss.trackId);
 	}
+}
+
+/** 文档标识：优先 uuid，没有时用标签页 ID */
+function docIdOf(doc: unknown): string {
+	const d = doc as { uuid?: unknown; tabId?: unknown } | undefined;
+	return String(d?.uuid ?? d?.tabId ?? '');
 }

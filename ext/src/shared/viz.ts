@@ -94,7 +94,8 @@ export function heatBitmap(a: NetAnalysis, plane: number, mode: 'panel' | 'osd')
 					data[o + 2] = 62;
 				}
 				else {
-					const [r, g, b] = turbo(t);
+					// 与画布叠加同一色标（最强处最亮），面板和画布上同一种颜色表示同样的强度
+					const [r, g, b] = osdColor(t);
 					const m = Math.min(1, t * 1.6);
 					data[o] = Math.round(42 + (r - 42) * m);
 					data[o + 1] = Math.round(50 + (g - 50) * m);
@@ -205,16 +206,6 @@ export function buildStreamlines(a: NetAnalysis, plane: number, maxLines = 260):
 	return out;
 }
 
-export const KIND_LABEL: Record<string, string> = {
-	'split-crossing': '跨分割',
-	'plane-edge': '贴平面边缘',
-	'no-return-via': '换层缺回流路径',
-	'far-return-via': '回流过孔偏远',
-	'no-reference': '无参考平面',
-	'disconnected': '回流不连通',
-	'far-ground': '端点地连接偏远',
-	'unrouted': '未布通',
-};
 export const SEV_COLOR = { high: '#ff4757', medium: '#ffa502', low: '#eccc68' } as const;
 export const SEV_LABEL = { high: '高', medium: '中', low: '低' } as const;
 export const FREQS = [0, 1e3, 1e4, 1e5, 1e6, 1e7, Infinity];

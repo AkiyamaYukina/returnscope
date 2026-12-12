@@ -3,15 +3,15 @@
  * 也可在普通浏览器打开（无 eda 时进入"回流实验室"示例板模式）。
  */
 import { Engine } from './engine.ts';
-import { Viewer, turbo, DECADES, type HoverInfo } from './render.ts';
+import { Viewer, DECADES, type HoverInfo } from './render.ts';
 import { extractBoard, readSelection, locate, highlightNet } from './extract.ts';
 import type { ScanRow } from './engine-core.ts';
 import { demoBoard } from '../../../core/src/demo.ts';
 import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
-import { FREQS, FREQ_LABEL, KIND_LABEL } from '../shared/viz.ts';
-import { ISSUE_TEXT, METRIC_HELP, VERDICT_COLOR, VERDICT_LABEL, dlClass, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
+import { FREQS, FREQ_LABEL, osdColor } from '../shared/viz.ts';
+import { ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, dlClass, esc, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -36,10 +36,6 @@ const S = {
 
 const engine = new Engine(!params.has('sync'));
 const $ = <T extends HTMLElement = HTMLElement>(sel: string): T => document.querySelector(sel) as T;
-
-function esc(s: string): string {
-	return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
-}
 
 function fmtFreq(f: number): string {
 	return FREQ_LABEL[FREQS.indexOf(f)] ?? `${f} Hz`;
@@ -76,12 +72,12 @@ function buildDom(): void {
 		</aside>
 	</main>
 	<footer id="status">准备中…</footer>
-	<div id="scanPanel" class="modal hidden"><div class="modal-box"><div class="modal-head"><b>全板回流扫描</b><span id="scanProg"></span><button id="scanClose">关闭</button></div><p class="cap">逐条网络计算回流，问题最严重的排在前面；点一行查看那条网络。</p><table><thead><tr><th>结论</th><th>网络</th><th title="${METRIC_HELP.deltaL}">附加电感 ΔL (nH)</th><th title="${METRIC_HELP.loop}">环路面积 (mm²)</th><th title="${METRIC_HELP.detour}">多绕 (mm)</th><th>严重</th><th>注意</th><th>提示</th><th>首要问题</th></tr></thead><tbody id="scanBody"></tbody></table></div></div>
+	<div id="scanPanel" class="modal hidden"><div class="modal-box"><div class="modal-head"><b>全板回流扫描</b><span id="scanProg"></span><button id="scanClose">关闭</button></div><p class="cap">逐条网络计算回流，问题最严重的排在前面；点一行查看那条网络。</p><table><thead><tr><th>结论</th><th>网络</th><th title="${esc(METRIC_HELP.deltaL)}">附加电感 ΔL (nH)</th><th title="${esc(METRIC_HELP.loop)}">环路面积 (mm²)</th><th title="${esc(METRIC_HELP.detour)}">多绕 (mm)</th><th>严重</th><th>注意</th><th>提示</th><th>首要问题</th></tr></thead><tbody id="scanBody"></tbody></table></div></div>
 </div>`;
 	const bar = $('#bar');
 	const stops: string[] = [];
 	for (let k = 0; k <= 10; k++) {
-		const [r, g, b] = turbo(1 - k / 10);
+		const [r, g, b] = osdColor(1 - k / 10);
 		stops.push(`rgb(${r},${g},${b}) ${k * 10}%`);
 	}
 	bar.style.background = `linear-gradient(to right, ${stops.join(',')})`;
@@ -179,11 +175,10 @@ function render(a: NetAnalysis): void {
 	renderStack(a);
 	// 问题
 	$('#icount').textContent = a.issues.length ? `(${a.issues.length})` : '';
-	const SEV_WORD = { high: '严重', medium: '注意', low: '提示' } as const;
 	$('#issues').innerHTML = a.issues.length
 		? a.issues.map((i, k) => {
 			const t = ISSUE_TEXT[i.kind];
-			return `<li class="${i.severity}" data-k="${k}"><span class="sev">${k + 1}</span><div><b>${esc(t?.title ?? KIND_LABEL[i.kind] ?? i.kind)}</b> <em>${SEV_WORD[i.severity]}</em><div class="why">${esc(i.message)}</div>${t && i.severity !== 'low' ? `<div class="fix">${esc(t.fix)}</div>` : ''}</div><button data-k="${k}">定位</button></li>`;
+			return `<li class="${i.severity}" data-k="${k}"><span class="sev">${k + 1}</span><div><b>${esc(t?.title ?? i.kind)}</b> <em>${SEV_WORD[i.severity]}</em><div class="why">${esc(i.message)}</div>${t && i.severity !== 'low' ? `<div class="fix">${esc(t.fix)}</div>` : ''}</div><button data-k="${k}">定位</button></li>`;
 		}).join('')
 		: '<li class="none">没有发现回流问题 ✓</li>';
 	$('#issues').querySelectorAll('button').forEach((b) => b.addEventListener('click', (e) => {
@@ -231,7 +226,7 @@ function onHover(h: HoverInfo | null): void {
 		return;
 	}
 	el.style.display = 'block';
-	const issue = h.issue ? `<br><b>${KIND_LABEL[h.issue.kind]}</b>：${esc(h.issue.message)}` : '';
+	const issue = h.issue ? `<br><b>${esc(ISSUE_TEXT[h.issue.kind]?.title ?? h.issue.kind)}</b>：${esc(h.issue.message)}` : '';
 	el.innerHTML = `(${h.x.toFixed(2)}, ${h.y.toFixed(2)}) mm · ${h.copper ? `|K| ${fmtK(h.k)}（峰值 ${(h.rel * 100).toFixed(1)}%）` : '无铜'}${issue}`;
 }
 

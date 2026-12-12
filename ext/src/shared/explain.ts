@@ -4,6 +4,14 @@
  */
 import type { IssueKind, NetAnalysis } from '../../../core/src/analyze.ts';
 
+/** 拼 HTML 时转义（属性值里的双引号也要转，说明文字里常带引号） */
+export function esc(s: string): string {
+	return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!);
+}
+
+/** 问题严重度的说法（控制条、详细面板共用） */
+export const SEV_WORD = { high: '严重', medium: '注意', low: '提示' } as const;
+
 export interface IssueText {
 	/** 标题（列表里用） */
 	title: string;
