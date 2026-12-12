@@ -11,7 +11,7 @@ import type { BoardModel } from '../../../core/src/board.ts';
 import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
 import { FREQS, FREQ_LABEL, logoMark, osdColor } from '../shared/viz.ts';
-import { ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, dlClass, esc, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
+import { ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, dlClass, esc, fixFor, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -178,7 +178,7 @@ function render(a: NetAnalysis): void {
 	$('#issues').innerHTML = a.issues.length
 		? a.issues.map((i, k) => {
 			const t = ISSUE_TEXT[i.kind];
-			return `<li class="${i.severity}" data-k="${k}"><span class="sev">${k + 1}</span><div><b>${esc(t?.title ?? i.kind)}</b> <em>${SEV_WORD[i.severity]}</em><div class="why">${esc(i.message)}</div>${t && i.severity !== 'low' ? `<div class="fix">${esc(t.fix)}</div>` : ''}</div><button data-k="${k}">定位</button></li>`;
+			return `<li class="${i.severity}" data-k="${k}"><span class="sev">${k + 1}</span><div><b>${esc(t?.title ?? i.kind)}</b> <em>${SEV_WORD[i.severity]}</em><div class="why">${esc(i.message)}</div>${t && i.severity !== 'low' ? `<div class="fix">${esc(fixFor(i))}</div>` : ''}</div><button data-k="${k}">定位</button></li>`;
 		}).join('')
 		: '<li class="none">没有发现回流问题 ✓</li>';
 	$('#issues').querySelectorAll('button').forEach((b) => b.addEventListener('click', (e) => {
