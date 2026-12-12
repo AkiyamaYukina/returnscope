@@ -7,7 +7,7 @@ import type { BoardModel, CopperArea, Component, Pad, Region, Stackup, Track, Vi
 import { LAYER_MULTI, LAYER_OUTLINE } from '../../../core/src/board.ts';
 import { appendArc, chainToRings, parseComplexPolygon, parsePolygonSource, padShapeRing, ringBBox, ringsToRegions } from '../../../core/src/geom.ts';
 import { buildStackup, presetStackup, type StackItem } from '../../../core/src/stackup.ts';
-import { layerLabel } from '../shared/explain.ts';
+import { layerLabel } from '../../../core/src/stackup.ts';
 
 const MIL = 0.0254;
 const SEG = { maxSeg: 4 }; // 圆弧离散最大弦长（mil）

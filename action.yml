@@ -1,0 +1,74 @@
+name: 回流透视 ReturnScope
+description: PCB 回流体检：读嘉立创EDA 专业版工程，逐条网络求解回流，给出结论、问题位置与改法，生成 HTML / JSON 报告
+author: AkiyamaYukina
+branding:
+  icon: activity
+  color: orange
+inputs:
+  project:
+    description: 工程文件（嘉立创EDA 专业版导出的 .epro2，或其中的 .epru）
+    required: true
+  pcb:
+    description: 工程里有多块 PCB 时，指定 PCB 名称或 uuid
+    required: false
+    default: ''
+  fail-on:
+    description: bad = 有"较差"网络时让检查失败；warn = 有"一般"及更差时失败；none = 只出报告不失败
+    required: false
+    default: bad
+  html:
+    description: HTML 报告路径
+    required: false
+    default: returnscope-report.html
+  json:
+    description: JSON 报告路径
+    required: false
+    default: returnscope-report.json
+  upload:
+    description: 是否把报告作为构建产物上传
+    required: false
+    default: 'true'
+outputs:
+  bad:
+    description: 结论为"较差"的网络数
+    value: ${{ steps.count.outputs.bad }}
+  warn:
+    description: 结论为"一般"的网络数
+    value: ${{ steps.count.outputs.warn }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '22'
+    - id: run
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        PCB: ${{ inputs.pcb }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        HTML_OUT: ${{ inputs.html }}
+        JSON_OUT: ${{ inputs.json }}
+        CLI: ${{ github.action_path }}/cli/returnscope.ts
+      run: |
+        args=("$PROJECT" --quiet --html "$HTML_OUT" --json "$JSON_OUT" --summary "$GITHUB_STEP_SUMMARY")
+        if [ -n "$PCB" ]; then args+=(--pcb "$PCB"); fi
+        if [ "$FAIL_ON" = "bad" ] || [ "$FAIL_ON" = "warn" ]; then args+=(--fail-on "$FAIL_ON"); fi
+        node "$CLI" "${args[@]}"
+    - id: count
+      if: always()
+      shell: bash
+      env:
+        JSON_OUT: ${{ inputs.json }}
+      run: |
+        if [ -f "$JSON_OUT" ]; then
+          node -e 'const r = JSON.parse(require("fs").readFileSync(process.env.JSON_OUT, "utf8")); console.log(`bad=${r.counts.bad}\nwarn=${r.counts.warn}`);' >> "$GITHUB_OUTPUT"
+        fi
+    - if: always() && inputs.upload == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: returnscope-report
+        path: |
+          ${{ inputs.html }}
+          ${{ inputs.json }}
+        if-no-files-found: ignore

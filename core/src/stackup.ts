@@ -94,3 +94,12 @@ export function presetStackup(name: string): Stackup {
 	if (!items) throw new Error(`未知层叠预设：${name}`);
 	return buildStackup(items, 'preset', name);
 }
+
+/** 图层名统一成中文（编辑器在英文界面下给的是 Top Layer / Inner1 / Bottom Layer） */
+export function layerLabel(name: string): string {
+	const n = name.trim();
+	if (/^top(\s*layer)?$/i.test(n)) return '顶层';
+	if (/^bottom(\s*layer)?$/i.test(n)) return '底层';
+	const m = /^inner\s*(?:layer\s*)?(\d+)$/i.exec(n);
+	return m ? `内层${m[1]}` : n;
+}

@@ -9,13 +9,17 @@
 		"node": ">=22.18.0"
 	},
 	"scripts": {
-		"test": "node --test --test-reporter=spec \"core/test/**/*.test.ts\" \"ext/test/**/*.test.ts\"",
+		"test": "node --test --test-reporter=spec \"core/test/**/*.test.ts\" \"ext/test/**/*.test.ts\" \"cli/test/**/*.test.ts\"",
 		"typecheck": "tsc -p tsconfig.json",
-		"proto": "node proto/mqs_proto.mjs"
+		"proto": "node proto/mqs_proto.mjs",
+		"scan": "node cli/returnscope.ts"
 	},
 	"devDependencies": {
 		"@types/node": "^22.20.8",
 		"esbuild": "^0.24.2",
 		"typescript": "^5.9.3"
+	},
+	"bin": {
+		"returnscope": "cli/returnscope.ts"
 	}
 }

@@ -1,0 +1,31 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    name: 测试（内核、解析器、插件逻辑）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+      - run: npm run typecheck
+      - name: 下载官方示例工程（解析器真实工程测试用）
+        run: node tools/fetch-samples.mjs
+        continue-on-error: true
+      - run: npm test
+  demo:
+    name: 回流体检 Action 演示（示例工程）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - id: rs
+        uses: ./
+        with:
+          project: examples/回流实验室示例板.epru
+          fail-on: none
+      - run: echo "较差 ${{ steps.rs.outputs.bad }} 条、一般 ${{ steps.rs.outputs.warn }} 条（示例板故意画了跨分割与换层缺电容，预期有较差）"
