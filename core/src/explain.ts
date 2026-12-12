@@ -79,10 +79,18 @@ export function fixFor(iss: Issue): string {
 	const t = ISSUE_TEXT[iss.kind];
 	const mm = (v: number): string => `${v < 10 ? v.toFixed(1) : v.toFixed(0)} mm`;
 	switch (iss.kind) {
-		case 'split-crossing':
+		case 'split-crossing': {
+			const sides = iss.nets?.length === 2 ? iss.nets : undefined;
+			if (sides) {
+				const cap = `在跨缝处 1 mm 内放一颗 100 nF 跨接电容，两脚分别接 ${sides[0]} 和 ${sides[1]}`;
+				return iss.bridgeMm !== undefined && iss.bridgeMm <= 3
+					? `缝两侧已经由跨接电容连通，影响不大；想更好就让走线避开这道缝。`
+					: `缝两侧是 ${sides[0]} 和 ${sides[1]} 两块不同网络的铜：让走线避开这道缝，或${cap}${iss.bridgeMm !== undefined ? `（现在最近的在 ${mm(iss.bridgeMm)} 外）` : ''}。"自动找修复位置"可以帮你找位置。`;
+			}
 			return iss.detourMm !== undefined
 				? `缝的一端离走线约 ${mm(iss.detourMm / 2)}：把走线挪到缝外，或从缝的这一端绕过去；缝两侧是不同网络时，可在跨缝处放跨接电容。`
 				: '这道缝一直通到铜皮外，回流在这一层上绕不过去：让走线避开它；缝两侧是不同网络时，可在跨缝处放跨接电容。';
+		}
 		case 'no-return-via':
 		case 'far-return-via':
 			return iss.distanceMm !== undefined && Number.isFinite(iss.distanceMm)

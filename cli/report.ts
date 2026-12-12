@@ -116,15 +116,30 @@ export function scanBoard(board: BoardModel, o: ScanOptions = {}): { report: Sca
 		}
 		o.onProgress?.(k + 1, nets.length, net);
 	});
-	// 最差的几条按控制条的精度重算，写回体检行（两处显示同一个 ΔL）
-	const details: NetAnalysis[] = [];
-	const worst = sortRows(rows).filter((r) => r.level === 'bad' || r.level === 'warn').slice(0, o.detail ?? 10);
-	for (const r of worst) {
-		const t = Date.now();
-		const a = analyzeNet(board, r.net, { maxNodes: 128 });
-		details.push(a);
-		rows[rows.findIndex((x) => x.net === r.net)] = rowOf(a, 128, Date.now() - t, o.wave);
+	// 复核：判为"较差"的全部、加上最差的前几条，按 128 节点（与控制条缺省精度相同）重算并写回。
+	// 80 节点在介质很薄的多层板上格子比介质还粗，ΔL 会算大（8 层板上见过 3.4 → 1.8 nH），较差的结论要用细网格确认
+	const fine = new Map<string, NetAnalysis>();
+	const nDetail = o.detail ?? 10;
+	const top = (): NetRow[] => sortRows(rows).filter((r) => r.level === 'bad' || r.level === 'warn').slice(0, nDetail);
+	if ((o.maxNodes ?? 80) < 128) {
+		const todo = new Set([...rows.filter((r) => r.level === 'bad').slice(0, 60), ...top()].map((r) => r.net));
+		let k = 0;
+		const recheck = (net: string): void => {
+			const t = Date.now();
+			const a = analyzeNet(board, net, { maxNodes: 128 });
+			fine.set(net, a);
+			rows[rows.findIndex((x) => x.net === net)] = rowOf(a, 128, Date.now() - t, o.wave);
+			o.onProgress?.(nets.length + ++k, nets.length + todo.size, `${net}（复核）`);
+		};
+		for (const net of todo) recheck(net);
+		// 复核后排名会变：新进前几条的也按细网格算
+		for (const r of top()) {
+			if (fine.has(r.net)) continue;
+			todo.add(r.net);
+			recheck(r.net);
+		}
 	}
+	const details: NetAnalysis[] = top().map((r) => fine.get(r.net) ?? analyzeNet(board, r.net, { maxNodes: 128 }));
 	const counts: Record<VerdictLevel, number> = { bad: 0, warn: 0, ok: 0, good: 0, na: 0 };
 	for (const r of rows) counts[r.level]++;
 	const report: ScanReport = {
@@ -239,7 +254,7 @@ figcaption{font-size:12px;color:#8b98a5;margin-top:4px}em.high{color:#ff6b6b;fon
 ${rep.warnings.length ? `<p class="dim">读板提示：${esc(rep.warnings.join('；'))}</p>` : ''}
 <h2>最需要先看的网络</h2>${detail || '<p class="dim">没有"较差"或"一般"的网络。</p>'}
 <h2>全部网络</h2><table><thead><tr><th>结论</th><th>网络</th><th>类型</th><th>ΔL (nH)</th><th>环路面积 (mm²)</th><th>首要问题 / 结论</th></tr></thead><tbody>${rep.rows.map(rowHtml).join('')}</tbody></table>
-<p class="note">ΔL：与"同样的端点、下方是完整铜皮、换层处紧挨着就有回流过孔"的理想情况相比多出来的环路电感。分档：&lt; ${DL_LEVEL.ok} nH 优秀，&lt; ${DL_LEVEL.warn} 良好，&lt; ${DL_LEVEL.bad} 一般，≥ ${DL_LEVEL.bad} 较差；有严重问题直接判较差，低速与电源走线最高判一般。体检用 80 节点网格，展开的几条按 128 节点精算。辐射估算按 ${esc(waveText(rep.wave))} 的电流、1 m 线缆、3 m 法估算，只给量级和改前改后的变化，不能替代实测。由 ${TOOL.name} ${TOOL.version} 生成 · <a href="https://github.com/AkiyamaYukina/returnscope">github.com/AkiyamaYukina/returnscope</a></p>
+<p class="note">ΔL：与"同样的端点、下方是完整铜皮、换层处紧挨着就有回流过孔"的理想情况相比多出来的环路电感。分档：&lt; ${DL_LEVEL.ok} nH 优秀，&lt; ${DL_LEVEL.warn} 良好，&lt; ${DL_LEVEL.bad} 一般，≥ ${DL_LEVEL.bad} 较差；有严重问题直接判较差，低速与电源走线最高判一般。体检先用 80 节点网格粗筛，判为较差的与最差的几条再按 128 节点复核（表里这些行是复核后的值）。辐射估算按 ${esc(waveText(rep.wave))} 的电流、1 m 线缆、3 m 法估算，只给量级和改前改后的变化，不能替代实测。由 ${TOOL.name} ${TOOL.version} 生成 · <a href="https://github.com/AkiyamaYukina/returnscope">github.com/AkiyamaYukina/returnscope</a></p>
 </main><script>${SPECTRUM_TIP_JS}</script></body></html>`;
 }
 

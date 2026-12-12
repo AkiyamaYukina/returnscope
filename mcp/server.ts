@@ -47,13 +47,13 @@ const TOOLS = [
 	{
 		name: 'scan_board',
 		title: '全板回流体检',
-		description: '把整块板的每条信号网络都算一遍（高频极限），按严重程度排序，返回各结论的数量和最需要先看的网络；可选写出自包含的 HTML 报告。4 层小板几秒，8 层 370 条网络约 6 分钟（会发进度通知）；只关心几条网络时用 nets 缩小范围。',
+		description: '把整块板的每条信号网络都算一遍（高频极限），按严重程度排序，返回各结论的数量和最需要先看的网络；可选写出自包含的 HTML 报告。4 层小板几秒，8 层 370 条网络约 10 分钟（会发进度通知）；只关心几条网络时用 nets 缩小范围。',
 		inputSchema: { type: 'object', properties: { project, pcb, nets: { type: 'array', items: { type: 'string' }, description: '可选：只查这些网络' }, top: { type: 'number', description: '返回最差的前几条（缺省 15）' }, html: { type: 'string', description: '可选：HTML 报告的输出路径' } }, required: ['project'] },
 	},
 	{
 		name: 'optimize_stitching',
 		title: '自动找换层处的修复位置',
-		description: '针对这条网络换层处的回流问题，在过孔附近搜索满足间距的位置补缝合过孔（同网络平面）或 0402 去耦电容（不同网络平面），逐个用求解器复算，返回建议放置的元件、位置（mm，相对画布原点）与 ΔL 改善。只给建议，不修改工程。',
+		description: '针对这条网络的回流问题自动找修复位置：换层处在过孔附近补缝合过孔（同网络平面）或 0402 去耦电容（不同网络平面）；走线跨过电源岛之间的缝时在跨缝处补 0402 跨接电容。逐个用求解器复算，返回建议放置的元件、位置（mm，相对画布原点）与 ΔL 改善。只给建议，不修改工程。',
 		inputSchema: { type: 'object', properties: { project, pcb, net: { type: 'string', description: '网络名' } }, required: ['project', 'net'] },
 	},
 ];
@@ -128,8 +128,8 @@ function callTool(name: string, args: Record<string, unknown>, progress?: (done:
 				const pads = x.pads.map((p) => ({ net: p.net, ...at(p.x, p.y) }));
 				const center = at(x.x, x.y);
 				const side = x.layer === 2 ? '底层' : '顶层';
-				fixes.push({ kind: 'cap', part: '0402 100nF', layer: side, center, rotation: x.rotation, pads, vias: x.vias.map((v) => ({ net: v.net, ...at(v.x, v.y), diameter: v.diameter, drill: v.drill })), ...common });
-				lines.push(`${k + 1}. 0402 100nF 电容，${side}，中心 (${center.x}, ${center.y}) mm，焊盘 ${pads.map((p) => `${p.net} (${p.x}, ${p.y})`).join('，')}，离换层过孔 ${f(x.distanceMm)} mm`);
+				fixes.push({ kind: 'cap', role: x.at.kind === 'split-crossing' ? 'bridge' : 'decoupling', part: '0402 100nF', layer: side, center, rotation: x.rotation, pads, vias: x.vias.map((v) => ({ net: v.net, ...at(v.x, v.y), diameter: v.diameter, drill: v.drill })), ...common });
+				lines.push(`${k + 1}. 0402 100nF ${x.at.kind === 'split-crossing' ? '跨接' : ''}电容，${side}，中心 (${center.x}, ${center.y}) mm，焊盘 ${pads.map((p) => `${p.net} (${p.x}, ${p.y})`).join('，')}，${x.at.kind === 'split-crossing' ? '跨在缝上，离跨缝处' : '离换层过孔'} ${f(x.distanceMm)} mm`);
 			}
 			else {
 				const p = at(x.x, x.y);

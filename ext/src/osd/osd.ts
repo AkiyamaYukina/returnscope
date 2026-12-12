@@ -684,7 +684,8 @@ export class Osd {
 		if (!sameNet) this.clearFix();
 		this.analysis = a;
 		this.state.analysis = a;
-		this.state.fix.available = a.issues.some((i) => i.kind === 'no-return-via' || i.kind === 'far-return-via');
+		// 能自动找位置的问题：换层缺回流通道，以及跨过两个不同网络之间的缝（补跨接电容）
+		this.state.fix.available = a.issues.some((i) => i.kind === 'no-return-via' || i.kind === 'far-return-via' || (i.kind === 'split-crossing' && i.severity !== 'low' && i.nets?.length === 2));
 		if (!sameNet || this.state.plane >= a.planes.length) {
 			let best = 0;
 			a.planes.forEach((p, i) => {
@@ -878,7 +879,7 @@ export class Osd {
 				if (f.vias.length) lines.push(`   安装过孔（${f.vias[0].diameter.toFixed(2)}/${f.vias[0].drill.toFixed(2)} mm）：${f.vias.map((v) => `${v.net} ${p(v.x, v.y)}`).join('，')}`);
 			}
 			else lines.push(`${i + 1}. ${f.net} 过孔 ${f.diameter.toFixed(2)}/${f.drill.toFixed(2)} mm，${p(f.x, f.y)} mm`);
-			lines.push(`   离换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`);
+			lines.push(`   ${f.at.kind === 'split-crossing' ? '跨在缝上，离跨缝处' : '离换层过孔'} ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`);
 		});
 		lines.push('坐标为 PCB 坐标，单位 mm（1 mil = 0.0254 mm）；放好后在画布上点一下这条走线即可复算。');
 		return lines.join('\n');

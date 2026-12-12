@@ -77,9 +77,13 @@ export interface Issue {
 	/** 贴边：走线离铜皮边缘至少要留的距离（3h，mm） */
 	needMm?: number;
 	trackId?: string;
-	/** 换层类问题：需要在其间转移回流的参考平面（图层 ID）及其网络 */
+	/** 换层类问题：需要在其间转移回流的参考平面（图层 ID）及其网络；跨分割：缝两侧是不同网络时的两个网络 */
 	planes?: number[];
 	nets?: string[];
+	/** 换层类问题：与 planes 一一对应的、换层点下方那块铜的网络 */
+	planeNets?: string[];
+	/** 跨分割：最近一颗承载回流的跨接电容离跨缝处的距离（mm） */
+	bridgeMm?: number;
 }
 
 export interface PlaneView {
@@ -275,6 +279,14 @@ function splitAtJunctions(tracks: Track[], vias: Via[], pads: Pad[]): Track[] {
 	return out;
 }
 
+/** 跨接电容候选：两个焊盘、贴装层高度（mm）、离回流路径的距离（mm） */
+interface Bridge {
+	designator: string;
+	pads: [Pad, Pad];
+	z: number;
+	dist: number;
+}
+
 /** 某层铺铜占板子面积的比例：大面积铺铜的层按参考平面看待；稀疏的信号层上走线下方没铜时，参考平面要隔着它往外找 */
 const fillCache = new WeakMap<BoardModel, Map<number, number>>();
 function layerFill(board: BoardModel, layer: number): number {
@@ -335,8 +347,11 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		splits[r.layer] = xv > 0 && xv < 1 ? xv : xs[ys.indexOf(Math.min(...ys))];
 	}
 	if (dual.every((r) => Math.abs(splits[r.layer] - geo[r.layer]) < 0.02)) return analyzeNetCore(board, net, opts);
-	const lIdeal = analyzeNetCore(board, net, { ...base, splits: geo, stopAfter: 'lideal' }).metrics.lIdealNh;
-	let res = analyzeNetCore(board, net, { ...base, splits, idealLnH: lIdeal });
+	// 计算区域按找到的分流重新确定：按距离分流时回流会经过的电源岛、跨接电容，实际不走了就不必包进来（区域小、网格细）
+	const g2 = analyzeNetCore(board, net, { ...opts, splits, stopAfter: 'grid' }).grid;
+	const fin: AnalyzeOptions = g2.nx > 1 ? { ...opts, window: [g2.x0, g2.y0, g2.x0 + (g2.nx - 1) * g2.d, g2.y0 + (g2.ny - 1) * g2.d] } : base;
+	const lIdeal = analyzeNetCore(board, net, { ...fin, splits: geo, stopAfter: 'lideal' }).metrics.lIdealNh;
+	let res = analyzeNetCore(board, net, { ...fin, splits, idealLnH: lIdeal });
 	if (res.metrics.deltaLnH === undefined && dual.length <= 3) {
 		// 比例是在粗网格上找的：比网格还窄的铜颈在粗网格上可能被看成连着、到了细网格才断开，这时按找到的比例反而走不通。
 		// 退回各层只走一侧的组合里、在当前网格上算得出且电感最小的那个
@@ -345,13 +360,13 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		for (let mask = 0; mask < 1 << dual.length; mask++) {
 			const sp = { ...splits };
 			dual.forEach((r, k) => (sp[r.layer] = (mask >> k) & 1));
-			const l = analyzeNetCore(board, net, { ...base, splits: sp, stopAfter: 'lact' }).metrics.lActNh;
+			const l = analyzeNetCore(board, net, { ...fin, splits: sp, stopAfter: 'lact' }).metrics.lActNh;
 			if (l !== undefined && l < bl) {
 				bl = l;
 				best = sp;
 			}
 		}
-		if (best) res = analyzeNetCore(board, net, { ...base, splits: best, idealLnH: lIdeal });
+		if (best) res = analyzeNetCore(board, net, { ...fin, splits: best, idealLnH: lIdeal });
 	}
 	res.solve.ms = res.solve.ms + g.solve.ms;
 	return res;
@@ -598,10 +613,38 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 		}
 	});
 	const planeNetOf = (pl: number): string => refPlanes.get(pl)?.net ?? '';
+	/**
+	 * 平面在某点的网络：同一层上有几块不同网络的铜（分成几块的电源层）时，取该点下方那块铜的网络；
+	 * 点落在反焊盘或空隙里就在 0.5–1.5 mm 的圆上取样按多数定。只有一个网络的平面直接用它。
+	 */
+	const localNetCache = new Map<string, string>();
+	const localNet = (pl: number, x: number, y: number): string => {
+		const dflt = planeNetOf(pl);
+		if (!board.areas.some((a) => a.layer === pl && a.net !== dflt && a.net !== net)) return dflt;
+		const key = `${pl}|${x.toFixed(3)}|${y.toFixed(3)}`;
+		const hit = localNetCache.get(key);
+		if (hit !== undefined) return hit;
+		const layer = layerById.get(pl)!;
+		let got = copperNetAt(board, layer, x, y, net, bbCache);
+		if (!got) {
+			const count = new Map<string, number>();
+			for (const rr of [0.5, 1, 1.5]) {
+				for (let k = 0; k < 8; k++) {
+					const n2 = copperNetAt(board, layer, x + rr * Math.cos((k * Math.PI) / 4), y + rr * Math.sin((k * Math.PI) / 4), net, bbCache);
+					if (n2) count.set(n2, (count.get(n2) ?? 0) + 1);
+				}
+				if (count.size) break;
+			}
+			got = [...count].sort((p2, q2) => q2[1] - p2[1])[0]?.[0] ?? null;
+		}
+		const out = got ?? dflt;
+		localNetCache.set(key, out);
+		return out;
+	};
 	const padById = new Map(board.pads.map((p) => [p.id, p]));
 	/** 端点的地连接：就近的平面网络过孔/通孔焊盘（10 mm 内取最近，超出 rTerm 时提示） */
-	const groundLocs = (px: number, py: number, pl: number): { locs: Loc[]; dist: number } => {
-		const gnet = planeNetOf(pl);
+	const groundLocs = (px: number, py: number, pl: number): { locs: Loc[]; dist: number; net: string } => {
+		const gnet = localNet(pl, px, py);
 		let best: Loc | null = null;
 		let bd = Infinity;
 		if (gnet) {
@@ -622,12 +665,12 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 				}
 			}
 		}
-		if (best && bd <= Math.max(rTerm, 10)) return { locs: [best], dist: bd };
-		return { locs: [{ x: px, y: py, w: 1 }], dist: bd };
+		if (best && bd <= Math.max(rTerm, 10)) return { locs: [best], dist: bd, net: gnet };
+		return { locs: [{ x: px, y: py, w: 1 }], dist: bd, net: gnet };
 	};
 	/** 平面 A↔B 之间的回流转移位置（同网络：该网络过孔；不同网络：两网络间的去耦电容） */
-	const transferLocs = (px: number, py: number, planes: number[]): { locs: Loc[]; dist: number } => {
-		const nets = [...new Set(planes.map(planeNetOf))];
+	const transferLocs = (px: number, py: number, planes: number[], netOf: (pl: number) => string): { locs: Loc[]; dist: number } => {
+		const nets = [...new Set(planes.map(netOf))];
 		const cands: Array<{ x: number; y: number; s: number; cap: boolean; perNet?: Record<string, [number, number]>; capZ?: number }> = [];
 		if (nets.length === 1) {
 			for (const v of board.vias) if (v.net === nets[0]) cands.push({ x: v.x, y: v.y, s: Math.hypot(v.x - px, v.y - py), cap: false });
@@ -660,7 +703,9 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 		const sum = inv.reduce((a, b) => a + b, 0);
 		return { locs: use.map((c, k) => ({ x: c.x, y: c.y, w: inv[k] / sum, perNet: c.perNet, capZ: c.capZ })), dist };
 	};
-	const sourcesMm = new Map<number, Array<{ x: number; y: number; current: number; kind: 'terminal' | 'transfer' }>>();
+	const sourcesMm = new Map<number, Array<{ x: number; y: number; current: number; kind: 'terminal' | 'transfer'; net?: string }>>();
+	/** 实际承载了回流的跨接电容（第 8 步判跨分割时用） */
+	const bridgeUsed: Array<{ pl: number; designator: string; x: number; y: number; nets: [string, string]; current: number }> = [];
 	const idealMm = new Map<number, Array<{ x: number; y: number; current: number }>>();
 	const transferSegs: Segment3[] = [];
 	const capPaths: CurrentPath[] = [];
@@ -705,7 +750,7 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			for (const [pl, v] of nz) {
 				const g = groundLocs(px, py, pl);
 				for (const l of g.locs) {
-					sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'terminal' });
+					sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'terminal', net: g.net });
 					idealMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w });
 					terminalsXY.push({ px, py, gx: l.x, gy: l.y, pl, current: v * l.w });
 					link(pl, px, py, l.x, l.y);
@@ -713,34 +758,36 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 				if (g.dist > rTerm) {
 					const pad = padOfRoot.get(r);
 					const tail = g.dist <= 10 ? `，最近的在 ${g.dist.toFixed(1)} mm 外` : '，按理想连接计算';
-					issues.push({ kind: 'far-ground', severity: 'low', layer: pl, x: px, y: py, distanceMm: g.dist, message: `${pad?.designator ?? '端点'}${pad?.number ? `.${pad.number}` : ''} 附近 ${rTerm} mm 内没有 ${planeNetOf(pl) || '参考'} 过孔${tail}` });
+					issues.push({ kind: 'far-ground', severity: 'low', layer: pl, x: px, y: py, distanceMm: g.dist, message: `${pad?.designator ?? '端点'}${pad?.number ? `.${pad.number}` : ''} 附近 ${rTerm} mm 内没有 ${g.net || '参考'} 过孔${tail}` });
 				}
 			}
 		}
 		else {
 			const planes = nz.map(([pl]) => pl);
-			const tl = transferLocs(px, py, planes);
-			const nets = [...new Set(planes.map(planeNetOf))];
+			const netOf = (pl: number): string => localNet(pl, px, py);
+			const planeNets = planes.map(netOf);
+			const tl = transferLocs(px, py, planes, netOf);
+			const nets = [...new Set(planeNets)];
 			const what = nets.length > 1 ? `${nets.join('↔')} 去耦电容` : `${nets[0]} 回流过孔`;
 			if (!tl.locs.length) {
 				// 没有任何转移通路：不能当成"原位转移"（那是理想情况），附加电感无法给出
-				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, planes, nets, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
-				for (const [pl, v] of nz) sourcesMm.get(pl)!.push({ x: px, y: py, current: v, kind: 'transfer' });
+				issues.push({ kind: 'no-return-via', severity: 'high', layer: planes[0], x: px, y: py, planes, nets, planeNets, message: `换层处找不到任何 ${what}，回流无法在参考平面间转移` });
+				for (const [pl, v] of nz) sourcesMm.get(pl)!.push({ x: px, y: py, current: v, kind: 'transfer', net: netOf(pl) });
 				noPath = true;
 				continue;
 			}
 			// 真正要从这里转移的回流：同网络时是全部转移量；两个网络时是两网络之间的净转移（夹在地和电源之间的内层走线，
 			// 大部分回流走地平面时只有一小部分要经电容转移）。不到三成的降一档
 			const netSum = new Map<string, number>();
-			for (const [pl, v] of nz) netSum.set(planeNetOf(pl), (netSum.get(planeNetOf(pl)) ?? 0) + v);
+			for (const [pl, v] of nz) netSum.set(netOf(pl), (netSum.get(netOf(pl)) ?? 0) + v);
 			const moved = (nets.length > 1 ? Math.max(...[...netSum.values()].map(Math.abs)) : nz.filter(([, v]) => v > 0).reduce((s2, [, v]) => s2 + v, 0)) / Math.abs(I);
 			const part = moved < 0.95 ? `（约 ${Math.round(moved * 100)}% 的回流要从这里转移）` : '';
-			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: moved >= 0.3 ? 'high' : 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）${part}` });
-			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: moved >= 0.3 ? 'medium' : 'low', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个${part}` });
+			if (tl.dist > rTr) issues.push({ kind: 'no-return-via', severity: moved >= 0.3 ? 'high' : 'medium', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, planeNets, message: `换层过孔 ${rTr} mm 内没有 ${what}（最近 ${tl.dist.toFixed(1)} mm）${part}` });
+			else if (tl.dist > 2) issues.push({ kind: 'far-return-via', severity: moved >= 0.3 ? 'medium' : 'low', layer: planes[0], x: px, y: py, distanceMm: tl.dist, planes, nets, planeNets, message: `换层过孔最近的 ${what} 在 ${tl.dist.toFixed(1)} mm 外，建议 1–2 mm 内补一个${part}` });
 			for (const [pl, v] of nz) {
 				for (const l of tl.locs) {
-					const [lx, ly] = l.perNet?.[planeNetOf(pl)] ?? [l.x, l.y];
-					sourcesMm.get(pl)!.push({ x: lx, y: ly, current: v * l.w, kind: 'transfer' });
+					const [lx, ly] = l.perNet?.[netOf(pl)] ?? [l.x, l.y];
+					sourcesMm.get(pl)!.push({ x: lx, y: ly, current: v * l.w, kind: 'transfer', net: netOf(pl) });
 					link(pl, px, py, lx, ly);
 				}
 			}
@@ -767,8 +814,8 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 				for (const [pa, va] of pos) {
 					for (const [pb, vb] of neg) {
 						const cur = ((va * -vb) / posSum) * l.w;
-						const [xb, yb] = l.perNet?.[planeNetOf(pb)] ?? [l.x, l.y];
-						const [xa, ya] = l.perNet?.[planeNetOf(pa)] ?? [l.x, l.y];
+						const [xb, yb] = l.perNet?.[netOf(pb)] ?? [l.x, l.y];
+						const [xa, ya] = l.perNet?.[netOf(pa)] ?? [l.x, l.y];
 						if (l.perNet && l.capZ !== undefined) {
 							const zc = l.capZ * M;
 							transferSegs.push({ x1: xb * M, y1: yb * M, z1: zOf(pb), x2: xb * M, y2: yb * M, z2: zc, current: cur });
@@ -780,6 +827,28 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 				}
 			}
 		}
+	}
+
+	// ---- 3b. 跨接电容：两脚分别接在同一参考层上两个不同网络铺铜的两脚器件（电源岛之间、分割两侧的高频回流通路） ----
+	const bridgeCands = new Map<number, Bridge[]>();
+	for (const pl of refPlanes.keys()) {
+		const netsOn = new Set(board.areas.filter((a) => a.layer === pl).map((a) => a.net));
+		if (netsOn.size < 2) continue;
+		const segs = links.get(pl) ?? [];
+		const list: Bridge[] = [];
+		for (const comp of board.components) {
+			if (comp.padIds.length !== 2) continue;
+			const cp = comp.padIds.map((id) => padById.get(id)).filter(Boolean) as Pad[];
+			if (cp.length !== 2 || cp[0].net === cp[1].net || !netsOn.has(cp[0].net) || !netsOn.has(cp[1].net)) continue;
+			const cx = (cp[0].x + cp[1].x) / 2;
+			const cy = (cp[0].y + cp[1].y) / 2;
+			let s2 = Infinity;
+			for (const l of segs) s2 = Math.min(s2, dist2PointSeg(cx, cy, l[0], l[1], l[2], l[3]));
+			const dist = Math.sqrt(s2);
+			if (dist > rTr) continue;
+			list.push({ designator: comp.designator, pads: [cp[0], cp[1]], z: (layerById.get(comp.layer) ?? stack.copper[0]).z, dist });
+		}
+		if (list.length) bridgeCands.set(pl, list);
 	}
 
 	// ---- 4. 计算区域与网格 ----
@@ -828,12 +897,27 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			const pos = srcs.filter((s) => s.current > 0).map(at).filter((c) => c >= 0);
 			const neg = srcs.filter((s) => s.current < 0).map(at).filter((c) => c >= 0);
 			if (!pos.length || !neg.length) return;
-			for (const [from, to] of [[pos, neg], [neg, pos]]) {
-				const pb = corridorBBox(cp.g, cp.mask, cp.cuts, from, to);
-				if (!pb) continue;
-				const pad = 2 * hMax + dc;
+			const pad = 2 * hMax + dc;
+			const growCells = (pb: [number, number, number, number] | null): void => {
+				if (!pb) return;
 				grow(fb[0] + pb[0] * dc - pad, fb[1] + pb[1] * dc - pad);
 				grow(fb[0] + (pb[2] + 1) * dc + pad, fb[1] + (pb[3] + 1) * dc + pad);
+			};
+			for (const [from, to] of [[pos, neg], [neg, pos]]) growCells(corridorBBox(cp.g, cp.mask, cp.cuts, from, to));
+			// 源与汇不在同一块铜上（分割开的电源岛）：回流只能经跨接电容过去，把电容和通往它们的通道并进来
+			const bl = bridgeCands.get(pl);
+			if (bl) {
+				const kc = (c: number): number => cp.comp.cellComp[c];
+				const pk = new Set(pos.map(kc));
+				const nk = new Set(neg.map(kc));
+				if ([...pk].some((x) => !nk.has(x)) || [...nk].some((x) => !pk.has(x))) {
+					const bc = bl.flatMap((b) => b.pads.map(at)).filter((c) => c >= 0);
+					for (const from of [pos, neg]) growCells(corridorBBox(cp.g, cp.mask, cp.cuts, from, bc));
+					for (const b of bl) for (const p of b.pads) {
+						grow(p.x - pad, p.y - pad);
+						grow(p.x + pad, p.y + pad);
+					}
+				}
 			}
 		});
 		// 只看挡在回流路上的孔洞：离该平面上任一回流线段 3h 以内（离得远的孔洞截断了也几乎不影响结果，却会让区域变大好几倍）
@@ -890,9 +974,8 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 		compOf.set(pl, compInfo(grid, buildTopology(grid, mask, cuts)));
 	}
 
-	/** 某单元中心是不是该平面网络的铺铜（用于注入点按网络吸附） */
-	const netIs = (pl: number): ((c: number) => boolean) | undefined => {
-		const want = planeNetOf(pl);
+	/** 某单元中心是不是指定网络（缺省为该平面网络）的铺铜（用于注入点按网络吸附） */
+	const netIsNet = (pl: number, want: string): ((c: number) => boolean) | undefined => {
 		const layer = layerById.get(pl)!;
 		if (!want || !board.areas.some((a) => a.layer === pl && a.net !== want)) return undefined;
 		return (c: number): boolean => {
@@ -922,7 +1005,7 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 			const srcs = [];
 			let bad = false;
 			for (const s of list) {
-				const cell = useIdeal ? nearestSet(grid, mask, s.x * M, s.y * M, snapR) : snapCell(grid, mask, compOf.get(pl)!, s.x * M, s.y * M, snapR, netIs(pl));
+				const cell = useIdeal ? nearestSet(grid, mask, s.x * M, s.y * M, snapR) : snapCell(grid, mask, compOf.get(pl)!, s.x * M, s.y * M, snapR, netIsNet(pl, ('net' in s && typeof s.net === 'string' && s.net) || planeNetOf(pl)));
 				if (cell < 0) {
 					bad = true;
 					break;
@@ -933,10 +1016,100 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 				failed.push(pl);
 				continue;
 			}
+			if (!useIdeal) bridgeBalance(pl, srcs);
 			inputs.push({ z: layer.z * M, copper: mask, cuts: useIdeal ? undefined : cutsOf.get(pl), sources: srcs, thickness: layer.thickness * M, label: layer.name });
 		}
 		return { inputs, failed };
 	};
+	/**
+	 * 同一参考层上被分割开的铜块（不同网络的电源岛等）：注入的回流在某块铜上进出不平衡时，只能经跨接电容流到别的铜块。
+	 * 各电容看作电感为 L 的支路（本体 ESL + 两段引线围成的小环，离走线越远越大），按支路网络把不平衡量分到各电容上
+	 * （各铜块"电位"满足 ΣG·ΔV = 注入量），每颗电容在两块铜上各加一个注入点，本体电流与引线竖直段计入环路电感。
+	 */
+	function bridgeBalance(pl: number, srcs: Array<{ cell: number; current: number }>): void {
+		const bl = bridgeCands.get(pl);
+		if (!bl) return;
+		const cc = compOf.get(pl)!.cellComp;
+		const sum = new Map<number, number>();
+		for (const sc of srcs) sum.set(cc[sc.cell], (sum.get(cc[sc.cell]) ?? 0) + sc.current);
+		const tiny = 1e-9 * Math.abs(I);
+		if (![...sum.values()].some((v) => Math.abs(v) > tiny)) return;
+		const mask = masks.get(pl)!;
+		const zp = layerById.get(pl)!.z;
+		const edges: Array<{ a: number; b: number; ca: number; cb: number; g: number; br: Bridge }> = [];
+		for (const br of bl) {
+			const [ca, cb] = br.pads.map((p) => snapCell(grid, mask, compOf.get(pl)!, p.x * M, p.y * M, snapR, netIsNet(pl, p.net)));
+			if (ca < 0 || cb < 0 || cc[ca] < 0 || cc[cb] < 0 || cc[ca] === cc[cb]) continue;
+			const hc = Math.max(0.05, Math.abs(br.z - zp)) * M;
+			const L = ((MU0 * hc) / Math.PI) * Math.log(Math.max(br.dist, 0.3) / 0.15) + CAP_ESL;
+			edges.push({ a: cc[ca], b: cc[cb], ca, cb, g: 1 / L, br });
+		}
+		if (!edges.length) return;
+		// 铜块编号 → 节点；按电容连通分组，每组注入量之和为零才配得平
+		const nodes = [...new Set([...sum.keys(), ...edges.flatMap((e) => [e.a, e.b])])].filter((k) => k >= 0);
+		const idx = new Map(nodes.map((k, i) => [k, i]));
+		const uf2 = new UnionFind(nodes.length);
+		for (const e of edges) uf2.union(idx.get(e.a)!, idx.get(e.b)!);
+		const groups = new Map<number, number[]>();
+		nodes.forEach((_, i) => {
+			const r = uf2.find(i);
+			if (!groups.has(r)) groups.set(r, []);
+			groups.get(r)!.push(i);
+		});
+		const V = new Float64Array(nodes.length);
+		for (const g of groups.values()) {
+			if (g.length < 2) continue;
+			const inj = g.map((i) => sum.get(nodes[i]) ?? 0);
+			if (Math.abs(inj.reduce((a, b) => a + b, 0)) > 1e-6 * Math.abs(I)) continue;
+			if (!inj.some((v) => Math.abs(v) > tiny)) continue;
+			// 以组内第一个节点为参考（电位 0），解其余节点：G·V = 注入量
+			const n = g.length - 1;
+			const pos = new Map(g.slice(1).map((i, k) => [i, k]));
+			const A = Array.from({ length: n }, () => new Float64Array(n + 1));
+			for (const e of edges) {
+				const ia = pos.get(idx.get(e.a)!);
+				const ib = pos.get(idx.get(e.b)!);
+				if (!g.includes(idx.get(e.a)!)) continue;
+				if (ia !== undefined) A[ia][ia] += e.g;
+				if (ib !== undefined) A[ib][ib] += e.g;
+				if (ia !== undefined && ib !== undefined) {
+					A[ia][ib] -= e.g;
+					A[ib][ia] -= e.g;
+				}
+			}
+			g.slice(1).forEach((i, k) => (A[k][n] = sum.get(nodes[i]) ?? 0));
+			for (let c = 0; c < n; c++) {
+				let piv = c;
+				for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[piv][c])) piv = r;
+				[A[c], A[piv]] = [A[piv], A[c]];
+				if (Math.abs(A[c][c]) < 1e-30) continue;
+				for (let r = 0; r < n; r++) {
+					if (r === c) continue;
+					const f = A[r][c] / A[c][c];
+					if (f) for (let q = c; q <= n; q++) A[r][q] -= f * A[c][q];
+				}
+			}
+			g.slice(1).forEach((i, k) => (V[i] = Math.abs(A[k][k]) > 1e-30 ? A[k][n] / A[k][k] : 0));
+			for (const e of edges) {
+				if (!g.includes(idx.get(e.a)!)) continue;
+				const f = e.g * (V[idx.get(e.a)!] - V[idx.get(e.b)!]);
+				if (Math.abs(f) < tiny) continue;
+				// 电流从铜块 a 经电容流到铜块 b：a 上抽出、b 上注入；竖直段 a 平面 → 电容 → b 平面
+				const [pa, pb] = e.br.pads;
+				srcs.push({ cell: e.ca, current: -f }, { cell: e.cb, current: f });
+				const list = sourcesMm.get(pl)!;
+				list.push({ x: pa.x, y: pa.y, current: -f, kind: 'transfer', net: pa.net }, { x: pb.x, y: pb.y, current: f, kind: 'transfer', net: pb.net });
+				const zc = e.br.z * M;
+				closures.push({ x1: pa.x * M, y1: pa.y * M, z1: zp * M, x2: pa.x * M, y2: pa.y * M, z2: zc, current: f });
+				capPaths.push({ z: zc, current: f, points: [pa.x * M, pa.y * M, pb.x * M, pb.y * M] });
+				closures.push({ x1: pb.x * M, y1: pb.y * M, z1: zc, x2: pb.x * M, y2: pb.y * M, z2: zp * M, current: f });
+				const key = `bridge:${e.br.designator}`;
+				capCurrent.set(key, (capCurrent.get(key) ?? 0) + Math.abs(f));
+				bridgeUsed.push({ pl, designator: e.br.designator, x: (pa.x + pb.x) / 2, y: (pa.y + pb.y) / 2, nets: [pa.net, pb.net], current: f });
+			}
+		}
+	}
+
 	const paths: CurrentPath[] = [];
 	tracks.forEach((t, k) => {
 		const c = tCur[k];
@@ -1147,6 +1320,17 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 					const y = t.y1 + uy * sm;
 					const det = detourAround(geom, x, y, -uy, ux, probeLen, d / 2);
 					const open = !Number.isFinite(det);
+					// 缝两侧的铜皮网络：不同网络（电源岛之间）时只能靠跨接电容连通
+					const sideNet = (u: number): string | null => (u < 0 || u > len ? null : copperNetAt(board, r.layer, t.x1 + ux * u, t.y1 + uy * u, net, bbCache));
+					const na = sideNet(gaps[q] - 0.15);
+					const nb = sideNet(gaps[q + 1] + 0.15);
+					const sides = na && nb && na !== nb ? [na, nb] : undefined;
+					const br = sides ? bridgeUsed.filter((b) => b.pl === r.layer.id && b.nets.includes(sides[0]) && b.nets.includes(sides[1]) && Math.abs(b.current) > 0.05 * Math.abs(I)).map((b) => ({ ...b, dd: Math.hypot(b.x - x, b.y - y) })).sort((p2, q2) => p2.dd - q2.dd)[0] : undefined;
+					const where = `走线跨越 ${r.layer.name}（${sides ? sides.join(' / ') : r.net || '参考平面'}）的分割/挖槽 ${runLen.toFixed(2)} mm`;
+					if (br && br.dd <= 3) {
+						issues.push({ kind: 'split-crossing', severity: 'low', layer: t.layer, trackId: t.id, x, y, lengthMm: runLen, nets: sides, bridgeMm: br.dd, message: `${where}，缝两侧经跨接电容 ${br.designator}（离跨缝处 ${br.dd.toFixed(1)} mm）连通` });
+						continue;
+					}
 					issues.push({
 						kind: 'split-crossing',
 						severity: open || det > 25 * h ? 'high' : det > 10 * h ? 'medium' : 'low',
@@ -1156,7 +1340,9 @@ function analyzeNetCore(board: BoardModel, net: string, opts: AnalyzeOptions = {
 						y,
 						lengthMm: runLen,
 						detourMm: open ? undefined : det,
-						message: `走线跨越 ${r.layer.name}（${r.net || '参考平面'}）的分割/挖槽 ${runLen.toFixed(2)} mm，${open ? '这道缝通到铜皮外，回流在这一层上绕不过去' : `高频回流要绕行约 ${det.toFixed(1)} mm`}`,
+						nets: sides,
+						bridgeMm: br?.dd,
+						message: `${where}，${br ? `最近的跨接电容 ${br.designator} 离跨缝处 ${br.dd.toFixed(1)} mm，回流要绕过去` : open ? '这道缝通到铜皮外，回流在这一层上绕不过去' : `高频回流要绕行约 ${det.toFixed(1)} mm`}`,
 					});
 				}
 			}

@@ -46,7 +46,8 @@ test('MCP 服务：握手、列出工具、分析一条网络、找修复位置�
 		const scan = await call('tools/call', { name: 'scan_board', arguments: { project: example }, _meta: { progressToken: 'scan-1' } });
 		console.log(scan.result.content[0].text.split('\n').map((l: string) => `  ${l}`).join('\n'));
 		assert.deepEqual(scan.result.structuredContent.counts, { bad: 2, warn: 1, ok: 0, good: 1, na: 0 });
-		assert.deepEqual(progress.map((x) => `${x.progressToken} ${x.progress}/${x.total}`), ['scan-1 1/4', 'scan-1 2/4', 'scan-1 3/4', 'scan-1 4/4'], '体检时逐网络发进度通知');
+		// 4 条粗筛，再用细网格复核较差的 2 条和一般的 1 条
+		assert.deepEqual(progress.map((x) => `${x.progressToken} ${x.progress}/${x.total}`), ['scan-1 1/4', 'scan-1 2/4', 'scan-1 3/4', 'scan-1 4/4', 'scan-1 5/7', 'scan-1 6/7', 'scan-1 7/7'], '体检时逐网络发进度通知，复核阶段接着往下数');
 		const bad = await call('tools/call', { name: 'analyze_return_path', arguments: { project: 'nope.epro2', net: 'X' } });
 		assert.equal(bad.result.isError, true);
 	}

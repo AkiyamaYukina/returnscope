@@ -262,7 +262,7 @@ const TEMPLATE = `
 <div class="rs-warn" data-k="warn" hidden></div>
 <div class="rs-msg" data-k="msg"></div>
 <div class="rs-issues" data-k="issues"></div>
-<div class="rs-fix" data-k="fixRow" hidden><button data-k="fix" title="在换层过孔附近找满足间距的位置，补去耦电容或地过孔，并重新计算效果">✦ 自动找修复位置</button><span class="rs-fixinfo" data-k="fixInfo"></span><button class="rs-tgl" data-k="fixPreview" title="画布和上面的结论切换成“补上之后”的模拟结果（不改板子）"><span class="rs-sw"></span>预览</button><button data-k="copyFix" title="复制放置清单：补什么、放在哪（坐标 mm）、两脚接什么，照着放就行" hidden>复制清单</button></div>
+<div class="rs-fix" data-k="fixRow" hidden><button data-k="fix" title="在换层过孔附近找满足间距的位置补去耦电容或地过孔、在跨分割处补跨接电容，并重新计算效果">✦ 自动找修复位置</button><span class="rs-fixinfo" data-k="fixInfo"></span><button class="rs-tgl" data-k="fixPreview" title="画布和上面的结论切换成“补上之后”的模拟结果（不改板子）"><span class="rs-sw"></span>预览</button><button data-k="copyFix" title="复制放置清单：补什么、放在哪（坐标 mm）、两脚接什么，照着放就行" hidden>复制清单</button></div>
 <div class="rs-panel rs-board" data-k="boardBox" hidden>
 	<div data-b="intro"><p>把整块板的每条信号网络都算一遍：问题点会标在画布上，最差的网络排在最前面，点一下就能看那条网络的回流。</p>
 	<button class="rs-go" data-a="scan">开始体检</button><span class="rs-dim" style="margin-left:8px">约需几十秒，期间可以继续操作</span></div>
@@ -832,9 +832,9 @@ ${t ? `<div class="rs-ifix">${esc(fixFor(iss))}</div>` : ''}</div>${fig ? `<figu
 					? `补 <b>${what}</b>，回流有了就近通道（附加电感 ${f2(r.after)} nH）`
 					: `补 <b>${what}</b>，附加电感 <b>↓${pct}%</b>`;
 		}
-		else info = fx.busy ? '在换层过孔附近找空位并重新计算，约几秒…' : '换层处回流没有就近通道，可以自动找位置补';
+		else info = fx.busy ? '在问题位置附近找空位并重新计算，约几秒…' : '回流没有就近通道，可以自动找位置补';
 		q('fixInfo').innerHTML = info;
-		q('fixInfo').title = r ? [`附加电感 ΔL ${f2(r.before)} → ${f2(r.after)} nH`, ...r.fixes.map((f, i) => `${i + 1}. ${f.kind === 'cap' ? `100nF 电容（${f.at.nets.join('–')}）` : `${f.at.nets[0]} 过孔`}，离换层过孔 ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`)].join('\n') : '';
+		q('fixInfo').title = r ? [`附加电感 ΔL ${f2(r.before)} → ${f2(r.after)} nH`, ...r.fixes.map((f, i) => `${i + 1}. ${f.kind === 'cap' ? `100nF ${f.at.kind === 'split-crossing' ? '跨接' : ''}电容（${f.at.nets.join('–')}）` : `${f.at.nets[0]} 过孔`}，${f.at.kind === 'split-crossing' ? '离跨缝处' : '离换层过孔'} ${f.distanceMm.toFixed(2)} mm，ΔL ${f2(f.deltaLBefore)} → ${f2(f.deltaLAfter)} nH`)].join('\n') : '';
 		q('fixPreview').hidden = !(r && r.fixes.length);
 		q('copyFix').hidden = !(r && r.fixes.length);
 		q('fixPreview').classList.toggle('rs-on', fx.preview);
