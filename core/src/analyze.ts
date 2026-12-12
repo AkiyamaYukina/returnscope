@@ -8,8 +8,10 @@ import { makeGrid, type Grid } from './grid.ts';
 import { SolverContext, solve, MU0, type PlaneInput, type CurrentPath, type PlaneSolution, type SolveResult } from './solver.ts';
 import type { DcResult } from './dc.ts';
 import { cellField, returnPathLength, magneticMoment, planeInductanceTerm, verticalInductance, loopEField, dBuV, type CellField, type Segment3 } from './metrics.ts';
-import { fillRegion, fillDisk, fillCapsule, fillRings, nearestSet } from './raster.ts';
+import { nearestSet } from './raster.ts';
 import { pointInRegion, pointInRing, ringBBox } from './geom.ts';
+import { buildTopology, type FaceCuts, type Topology } from './topology.ts';
+import { planeGeom, rasterGeom, outlineMaskOf, faceCuts, segmentCover, complement, unionIntervals, type PlaneGeom } from './cuts.ts';
 
 const M = 1e-3; // mm → m
 /** 0402 去耦电容本体的寄生电感（安装过孔作为竖直段另算） */
@@ -38,6 +40,8 @@ export interface AnalyzeOptions {
 	trackIds?: string[];
 	/** 跨调用缓存（同一板子、同一网络与精度下，直流解/高频解/ΔL 与频率无关，可复用） */
 	cache?: Map<string, unknown>;
+	/** 指定计算区域 [x0,y0,x1,y1]（mm），不再自动确定；用于验证自动区域是否截掉了回流 */
+	window?: [number, number, number, number];
 }
 
 interface CacheEntry {
@@ -60,6 +64,8 @@ export interface Issue {
 	message: string;
 	lengthMm?: number;
 	distanceMm?: number;
+	/** 跨分割：回流绕过这道缝要多走的路（mm）；缝通到板边、平面上绕不过去时不给 */
+	detourMm?: number;
 	trackId?: string;
 	/** 换层类问题：需要在其间转移回流的参考平面（图层 ID）及其网络 */
 	planes?: number[];
@@ -214,7 +220,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const warnings: string[] = [];
 	const issues: Issue[] = [];
 	const stack = board.stackup;
-	const cacheKey = JSON.stringify({ net, maxNodes, cellsPerH, I, d: opts.driverPadId ?? '', t: opts.trackIds ?? null, rTerm, rTr });
+	const cacheKey = JSON.stringify({ net, maxNodes, cellsPerH, I, d: opts.driverPadId ?? '', t: opts.trackIds ?? null, rTerm, rTr, w: opts.window ?? null });
 	let entry = opts.cache?.get(cacheKey) as CacheEntry | undefined;
 	if (opts.cache && !entry) {
 		entry = {};
@@ -510,6 +516,15 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		return best < 0.05 ? dmin : 0.6;
 	};
 	const terminalsXY: Array<{ px: number; py: number; gx: number; gy: number; pl: number; current: number }> = [];
+	/** 每个平面上回流要走的线段（走线投影、端点→地孔、换层孔→转移点），用来判断哪些孔洞挡在回流路上 */
+	const links = new Map<number, number[][]>();
+	const link = (pl: number, x1: number, y1: number, x2: number, y2: number): void => {
+		if (!links.has(pl)) links.set(pl, []);
+		links.get(pl)!.push([x1, y1, x2, y2]);
+	};
+	tracks.forEach((t, k) => {
+		if (tCur[k] !== 0) for (const r of refsOf.get(t.layer) ?? []) link(r.layer.id, t.x1, t.y1, t.x2, t.y2);
+	});
 	for (const pl of refPlanes.keys()) {
 		sourcesMm.set(pl, []);
 		idealMm.set(pl, []);
@@ -527,6 +542,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 					sourcesMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w, kind: 'terminal' });
 					idealMm.get(pl)!.push({ x: l.x, y: l.y, current: v * l.w });
 					terminalsXY.push({ px, py, gx: l.x, gy: l.y, pl, current: v * l.w });
+					link(pl, px, py, l.x, l.y);
 				}
 				if (g.dist > rTerm) {
 					const pad = padOfRoot.get(r);
@@ -553,6 +569,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 				for (const l of tl.locs) {
 					const [lx, ly] = l.perNet?.[planeNetOf(pl)] ?? [l.x, l.y];
 					sourcesMm.get(pl)!.push({ x: lx, y: ly, current: v * l.w, kind: 'transfer' });
+					link(pl, px, py, lx, ly);
 				}
 			}
 			// 转移电流从净流出平面 pb 经过孔/电容流向净流入平面 pa：
@@ -620,42 +637,59 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 		const b2 = ringBBox(r.outer);
 		obb = [Math.min(obb[0], b2[0]), Math.min(obb[1], b2[1]), Math.max(obb[2], b2[2]), Math.max(obb[3], b2[3])];
 	}
-	// 绕行通道：在整板粗网格上 BFS 找源→汇的铜皮通路，把通路包围盒并入计算区域，
-	// 否则窄计算区域会把绕过分割端部的回流通道截掉
+	// 整板粗网格（窄缝按切边保留）上做两件事：
+	//  1) 绕行通道 —— 正负注入点之间的最短铜皮通路并入计算区域，否则窄区域会截掉绕过分割端部的回流通道。
+	//     从正、负两侧各做一次多源 BFS，计算区域与哪一端是驱动端无关。
+	//  2) 封闭孔洞 —— 靠近走线的开槽/挖空若被计算区域截断，在区域里会变成"通到边界的缺口"，
+	//     回流只能从一端绕（拓扑变了，ΔL 偏大且随网格跳动），所以把整个孔洞并进计算区域。
+	const holeBoxes: number[][] = [];
 	{
 		const fb = Number.isFinite(obb[0]) ? obb : [bb[0] - 20, bb[1] - 20, bb[2] + 20, bb[3] + 20];
 		const dc = Math.max(0.1, Math.max(fb[2] - fb[0], fb[3] - fb[1]) / 400);
-		const gc = makeGrid(fb[0] * M, fb[1] * M, fb[2] * M, fb[3] * M, dc * M);
-		const oc = new Uint8Array((gc.nx - 1) * (gc.ny - 1));
-		if (board.outline.length) for (const r of board.outline) fillRegion(gc, oc, r, 1, M);
-		else oc.fill(1);
-		for (const pl of refPlanes.keys()) {
-			const mc = planeMask(board, gc, pl, oc);
+		const pls = [...refPlanes.keys()];
+		const coarse = pls.map((pl) => coarsePlane(board, pl, fb, dc));
+		const snapC = Math.ceil(0.6 / dc);
+		pls.forEach((pl, k) => {
+			const cp = coarse[k];
 			const srcs = sourcesMm.get(pl)!;
-			const pos = srcs.filter((s) => s.current > 0);
-			const neg = srcs.filter((s) => s.current < 0);
-			if (!pos.length || !neg.length) continue;
-			const snap = Math.ceil(0.6 / dc);
-			const start = nearestSet(gc, mc, pos[0].x * M, pos[0].y * M, snap);
-			const goals = [...pos.slice(1), ...neg].map((s) => nearestSet(gc, mc, s.x * M, s.y * M, snap)).filter((c) => c >= 0);
-			const pb = bfsPathBBox(gc, mc, start, goals);
-			if (pb) {
+			const at = (s: { x: number; y: number }): number => snapCell(cp.g, cp.mask, cp.comp, s.x * M, s.y * M, snapC);
+			const pos = srcs.filter((s) => s.current > 0).map(at).filter((c) => c >= 0);
+			const neg = srcs.filter((s) => s.current < 0).map(at).filter((c) => c >= 0);
+			if (!pos.length || !neg.length) return;
+			for (const [from, to] of [[pos, neg], [neg, pos]]) {
+				const pb = corridorBBox(cp.g, cp.mask, cp.cuts, from, to);
+				if (!pb) continue;
 				const pad = 2 * hMax + dc;
 				grow(fb[0] + pb[0] * dc - pad, fb[1] + pb[1] * dc - pad);
 				grow(fb[0] + (pb[2] + 1) * dc + pad, fb[1] + (pb[3] + 1) * dc + pad);
 			}
-		}
+		});
+		// 只看挡在回流路上的孔洞：离该平面上任一回流线段 3h 以内（离得远的孔洞截断了也几乎不影响结果，却会让区域变大好几倍）
+		const near = 3 * hMax;
+		pls.forEach((pl, k) => {
+			const ls = links.get(pl) ?? [];
+			for (const hb of coarse[k].holes) if (ls.some((l) => segRectDist(l[0], l[1], l[2], l[3], hb) <= near)) holeBoxes.push(hb);
+		});
 	}
 	let x0 = bb[0] - margin;
 	let y0 = bb[1] - margin;
 	let x1 = bb[2] + margin;
 	let y1 = bb[3] + margin;
+	for (const hb of holeBoxes) {
+		if (hb[0] >= x0 && hb[1] >= y0 && hb[2] <= x1 && hb[3] <= y1) continue;
+		const pad = margin;
+		x0 = Math.min(x0, hb[0] - pad);
+		y0 = Math.min(y0, hb[1] - pad);
+		x1 = Math.max(x1, hb[2] + pad);
+		y1 = Math.max(y1, hb[3] + pad);
+	}
 	if (Number.isFinite(obb[0])) {
 		x0 = Math.max(x0, obb[0] - 0.5);
 		y0 = Math.max(y0, obb[1] - 0.5);
 		x1 = Math.min(x1, obb[2] + 0.5);
 		y1 = Math.min(y1, obb[3] + 0.5);
 	}
+	if (opts.window) [x0, y0, x1, y1] = opts.window;
 	const span = Math.max(x1 - x0, y1 - y0);
 	const d = Math.max(hMin / cellsPerH, span / (maxNodes - 1));
 	if (d > hMin / 1.5) warnings.push(`网格 ${d.toFixed(3)} mm 粗于介质厚度 ${hMin.toFixed(3)} mm 的 2/3，回流横向宽度为近似值；可提高"精度"`);
@@ -664,12 +698,19 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	const R = grid.ny - 1;
 
 	// ---- 5. 参考平面铜皮掩码 ----
-	const outlineMask = new Uint8Array(C * R);
-	if (board.outline.length) for (const r of board.outline) fillRegion(grid, outlineMask, r, 1, M);
-	else outlineMask.fill(1);
+	const outlineMask = outlineMaskOf(grid, board);
 	const planeIds = [...refPlanes.keys()];
 	const masks = new Map<number, Uint8Array>();
-	for (const pl of planeIds) masks.set(pl, planeMask(board, grid, pl, outlineMask));
+	const cutsOf = new Map<number, FaceCuts>();
+	const compOf = new Map<number, CompInfo>();
+	for (const pl of planeIds) {
+		const geom = geomOf(board, pl);
+		const mask = rasterGeom(grid, geom, outlineMask);
+		const cuts = faceCuts(grid, geom, mask);
+		masks.set(pl, mask);
+		cutsOf.set(pl, cuts);
+		compOf.set(pl, compInfo(grid, buildTopology(grid, mask, cuts)));
+	}
 
 	// ---- 6. 求解 ----
 	const gridKey = `${grid.x0}|${grid.y0}|${grid.d}|${grid.nx}|${grid.ny}`;
@@ -692,7 +733,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 			const srcs = [];
 			let bad = false;
 			for (const s of list) {
-				const cell = nearestSet(grid, mask, s.x * M, s.y * M, snapR);
+				const cell = useIdeal ? nearestSet(grid, mask, s.x * M, s.y * M, snapR) : snapCell(grid, mask, compOf.get(pl)!, s.x * M, s.y * M, snapR);
 				if (cell < 0) {
 					bad = true;
 					break;
@@ -703,7 +744,7 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 				failed.push(pl);
 				continue;
 			}
-			inputs.push({ z: layer.z * M, copper: mask, sources: srcs, thickness: layer.thickness * M, label: layer.name });
+			inputs.push({ z: layer.z * M, copper: mask, cuts: useIdeal ? undefined : cutsOf.get(pl), sources: srcs, thickness: layer.thickness * M, label: layer.name });
 		}
 		return { inputs, failed };
 	};
@@ -852,56 +893,73 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	for (const v of vias) ownHoles.push([v.x, v.y, v.diameter / 2 + exPad]);
 	for (const p of pads) if (p.layer === LAYER_MULTI) ownHoles.push([p.x, p.y, (p.drill ?? 0.6) / 2 + 0.3 + exPad]);
 	const nearOwn = (x: number, y: number, extra: number): boolean => ownHoles.some(([hx, hy, r]) => (x - hx) ** 2 + (y - hy) ** 2 <= (r + extra) ** 2);
+	const probeLen = Number.isFinite(obb[0]) ? Math.hypot(obb[2] - obb[0], obb[3] - obb[1]) + 1 : 100;
 	tracks.forEach((t, k) => {
 		if (tCur[k] === 0) return;
+		const len = trackLen(t);
+		if (!(len > 0)) return;
+		const ux = (t.x2 - t.x1) / len;
+		const uy = (t.y2 - t.y1) / len;
 		for (const r of refsOf.get(t.layer) ?? []) {
-			const mask = masks.get(r.layer.id)!;
+			const geom = geomOf(board, r.layer.id);
 			const h = Math.abs(r.layer.z - layerById.get(t.layer)!.z);
-			const len = trackLen(t);
+			// 跨分割：沿走线中心线按精确铜皮几何找空隙（比网格还窄的缝也算），严重度按回流要绕多远
+			let cov = segmentCover(geom, t.x1, t.y1, t.x2, t.y2, d / 2);
+			if (cov.length) {
+				const own: number[] = [];
+				for (const [hx, hy, hr] of ownHoles) {
+					const w = -(hx - t.x1) * uy + (hy - t.y1) * ux;
+					if (Math.abs(w) >= hr) continue;
+					const u = (hx - t.x1) * ux + (hy - t.y1) * uy;
+					const hw = Math.sqrt(hr * hr - w * w);
+					own.push(u - hw, u + hw);
+				}
+				if (own.length) cov = unionIntervals(cov, own);
+				const gaps = complement(cov, len);
+				for (let q = 0; q < gaps.length; q += 2) {
+					const runLen = gaps[q + 1] - gaps[q];
+					if (runLen < 1e-3) continue;
+					const sm = (gaps[q] + gaps[q + 1]) / 2;
+					const x = t.x1 + ux * sm;
+					const y = t.y1 + uy * sm;
+					const det = detourAround(geom, x, y, -uy, ux, probeLen, d / 2);
+					const open = !Number.isFinite(det);
+					issues.push({
+						kind: 'split-crossing',
+						severity: open || det > 25 * h ? 'high' : det > 10 * h ? 'medium' : 'low',
+						layer: t.layer,
+						trackId: t.id,
+						x,
+						y,
+						lengthMm: runLen,
+						detourMm: open ? undefined : det,
+						message: `走线跨越 ${r.layer.name}（${r.net || '参考平面'}）的分割/挖槽 ${runLen.toFixed(2)} mm，${open ? '这道缝通到铜皮外，回流在这一层上绕不过去' : `高频回流要绕行约 ${det.toFixed(1)} mm`}`,
+					});
+				}
+			}
+			// 贴边：铜上但 3h 内有空隙（含比网格还窄的缝）
+			const mask = masks.get(r.layer.id)!;
+			const cuts = cutsOf.get(r.layer.id)!;
 			const n = Math.max(2, Math.ceil(len / (d / 2)));
-			let runStart = -1;
-			let seenCopper = false;
 			let edgeRun = 0;
 			let edgeStart = -1;
 			const edgeR = Math.max(1, Math.round((3 * h) / d));
-			for (let s = 0; s <= n; s++) {
-				const x = t.x1 + ((t.x2 - t.x1) * s) / n;
-				const y = t.y1 + ((t.y2 - t.y1) * s) / n;
+			const voidAt = (ii: number, jj: number): boolean => {
+				if (ii < 0 || jj < 0 || ii >= C || jj >= R || !mask[jj * C + ii]) return true;
+				return !!(cuts.cutX[jj * grid.nx + ii] || cuts.cutX[jj * grid.nx + ii + 1] || cuts.cutY[jj * C + ii] || cuts.cutY[(jj + 1) * C + ii]);
+			};
+			for (let s2 = 0; s2 <= n; s2++) {
+				const x = t.x1 + ((t.x2 - t.x1) * s2) / n;
+				const y = t.y1 + ((t.y2 - t.y1) * s2) / n;
 				const i = Math.floor((x - x0) / d);
 				const j = Math.floor((y - y0) / d);
-				const inside = i >= 0 && j >= 0 && i < C && j < R;
-				const cu = (inside && mask[j * C + i] === 1) || nearOwn(x, y, 0);
-				if (!cu && runStart < 0) runStart = s;
-				if (cu || s === n) {
-					if (runStart >= 0) {
-						const sEnd = cu ? s : s + 1;
-						const runLen = ((sEnd - runStart) * len) / n;
-						if (runLen > 0 && (seenCopper || cu)) {
-							const sm = (runStart + sEnd - 1) / 2;
-							issues.push({
-								kind: 'split-crossing',
-								severity: runLen > 3 * h ? 'high' : runLen > h ? 'medium' : 'low',
-								layer: t.layer,
-								trackId: t.id,
-								x: t.x1 + ((t.x2 - t.x1) * sm) / n,
-								y: t.y1 + ((t.y2 - t.y1) * sm) / n,
-								lengthMm: runLen,
-								message: `走线跨越 ${r.layer.name}（${r.net || '参考平面'}）的分割/挖槽 ${runLen.toFixed(2)} mm，高频回流被迫绕行`,
-							});
-						}
-						runStart = -1;
-					}
-					if (cu) seenCopper = true;
-				}
-				// 贴边：铜上但 3h 内有空隙
+				const cu = (i >= 0 && j >= 0 && i < C && j < R && mask[j * C + i] === 1) || nearOwn(x, y, 0);
 				let nearEdge = false;
 				if (cu && !nearOwn(x, y, 3 * h)) {
 					for (let dj = -edgeR; dj <= edgeR && !nearEdge; dj++) {
 						for (let di = -edgeR; di <= edgeR; di++) {
 							if (di * di + dj * dj > edgeR * edgeR) continue;
-							const ii = i + di;
-							const jj = j + dj;
-							if (ii < 0 || jj < 0 || ii >= C || jj >= R || !mask[jj * C + ii]) {
+							if (voidAt(i + di, j + dj)) {
 								nearEdge = true;
 								break;
 							}
@@ -909,10 +967,10 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 					}
 				}
 				if (nearEdge) {
-					if (edgeStart < 0) edgeStart = s;
-					edgeRun = s - edgeStart + 1;
+					if (edgeStart < 0) edgeStart = s2;
+					edgeRun = s2 - edgeStart + 1;
 				}
-				if ((!nearEdge || s === n) && edgeStart >= 0) {
+				if ((!nearEdge || s2 === n) && edgeStart >= 0) {
 					const runLen = (edgeRun * len) / n;
 					if (runLen >= 5 * h) {
 						const sm = edgeStart + edgeRun / 2;
@@ -949,75 +1007,213 @@ export function analyzeNet(board: BoardModel, net: string, opts: AnalyzeOptions 
 	}
 }
 
-/** 某铜层在网格上的铜皮掩码：铺铜/填充（内电层减反焊盘）+ 焊盘 + 走线 + 过孔环，限制在板框内 */
+/** 某铜层在网格上的铜皮掩码：铺铜/填充（内电层减反焊盘）+ 同网络焊盘/走线/过孔，限制在板框内 */
 export function planeMask(board: BoardModel, grid: Grid, pl: number, outlineMask: Uint8Array): Uint8Array {
-	const C = grid.nx - 1;
-	const R = grid.ny - 1;
-	const mask = new Uint8Array(C * R);
-	for (const a of board.areas) {
-		if (a.layer !== pl) continue;
-		for (const r of a.regions) fillRegion(grid, mask, r, 1, M);
-		if (a.strokeWidth && a.strokeWidth > 0) {
-			for (const r of a.regions) {
-				for (const ring of [r.outer, ...r.holes]) {
-					const n = ring.length;
-					for (let i = 0, j = n - 2; i < n; j = i, i += 2) fillCapsule(grid, mask, ring[j], ring[j + 1], ring[i], ring[i + 1], a.strokeWidth / 2, 1, M);
-				}
-			}
-		}
-		if (a.kind === 'plane') {
-			for (const v of board.vias) if (v.net !== a.net) fillDisk(grid, mask, v.x, v.y, v.diameter / 2 + board.planeClearance, 0, M);
-			for (const p of board.pads) if (p.layer === LAYER_MULTI && p.net !== a.net) fillDisk(grid, mask, p.x, p.y, (p.drill ?? 0.3) / 2 + 0.15 + board.planeClearance, 0, M);
-		}
-	}
-	// 只画与该层铜皮同网络、真正连在平面上的焊盘/走线/过孔。其他网络的过孔在平面上有反焊盘，
-	// 若把它们画成铜，会在反焊盘里形成孤岛，回流注入点吸附上去就会误报"平面不连通"
-	const nets = new Set(board.areas.filter((a) => a.layer === pl).map((a) => a.net));
-	for (const p of board.pads) if (p.layer === pl && nets.has(p.net)) fillRings(grid, mask, [p.shape], 1, M);
-	for (const t of board.tracks) if (t.layer === pl && nets.has(t.net)) fillCapsule(grid, mask, t.x1, t.y1, t.x2, t.y2, t.width / 2, 1, M);
-	for (const v of board.vias) if (nets.has(v.net)) fillDisk(grid, mask, v.x, v.y, v.diameter / 2, 1, M);
-	for (let c = 0; c < C * R; c++) mask[c] &= outlineMask[c];
-	return mask;
+	return rasterGeom(grid, geomOf(board, pl), outlineMask);
 }
 
-/** 4 连通 BFS：从 start 到所有 goals 的最短路径所经单元的包围盒 [i0,j0,i1,j1]；有不可达目标时返回 null */
-function bfsPathBBox(g: Grid, mask: Uint8Array, start: number, goals: number[]): [number, number, number, number] | null {
-	if (start < 0 || !goals.length) return null;
+/** 板级缓存（板模型不可变：改板都会生成新对象），全板体检时各网络共用 */
+const boardCache = new WeakMap<BoardModel, Map<string, unknown>>();
+function cached<T>(board: BoardModel, key: string, make: () => T): T {
+	let m = boardCache.get(board);
+	if (!m) {
+		m = new Map();
+		boardCache.set(board, m);
+	}
+	if (!m.has(key)) m.set(key, make());
+	return m.get(key) as T;
+}
+
+function geomOf(board: BoardModel, pl: number): PlaneGeom {
+	return cached(board, `geom#${pl}`, () => planeGeom(board, pl));
+}
+
+/** 铜块编号与各铜块的单元包围盒 [i0,j0,i1,j1] */
+interface CompInfo {
+	cellComp: Int32Array;
+	bb: Int32Array;
+}
+
+function compInfo(g: Grid, topo: Topology): CompInfo {
 	const C = g.nx - 1;
+	const bb = new Int32Array(4 * topo.nComp);
+	for (let k = 0; k < topo.nComp; k++) {
+		bb[4 * k] = 1 << 30;
+		bb[4 * k + 1] = 1 << 30;
+		bb[4 * k + 2] = -1;
+		bb[4 * k + 3] = -1;
+	}
+	const cc = topo.cellComp;
+	for (let c = 0; c < cc.length; c++) {
+		const k = cc[c];
+		if (k < 0) continue;
+		const i = c % C;
+		const j = (c - i) / C;
+		if (i < bb[4 * k]) bb[4 * k] = i;
+		if (j < bb[4 * k + 1]) bb[4 * k + 1] = j;
+		if (i > bb[4 * k + 2]) bb[4 * k + 2] = i;
+		if (j > bb[4 * k + 3]) bb[4 * k + 3] = j;
+	}
+	return { cellComp: cc, bb };
+}
+
+/**
+ * 注入点吸附到铜单元。花焊盘里的过孔在粗网格下会被十字缝切成只有一两格的孤岛，
+ * 吸附到它上面会误报"不连通"：最近的铜单元若属于只围着该点（1 mm 内）的小铜块，改吸附到附近的大铜块。
+ */
+function snapCell(g: Grid, mask: Uint8Array, comp: CompInfo, x: number, y: number, maxR: number): number {
+	const c0 = nearestSet(g, mask, x, y, maxR);
+	if (c0 < 0) return c0;
+	const C = g.nx - 1;
+	const ci = Math.floor((x - g.x0) / g.d);
+	const cj = Math.floor((y - g.y0) / g.d);
+	const W = Math.max(maxR, Math.ceil(1e-3 / g.d));
+	const small = (c: number): boolean => {
+		const k = comp.cellComp[c];
+		if (k < 0) return true;
+		const b = 4 * k;
+		return comp.bb[b] >= ci - W && comp.bb[b + 2] <= ci + W && comp.bb[b + 1] >= cj - W && comp.bb[b + 3] <= cj + W;
+	};
+	if (!small(c0)) return c0;
+	let best = -1;
+	let bd = Infinity;
+	for (let j = cj - W - 1; j <= cj + W + 1; j++) {
+		if (j < 0 || j >= g.ny - 1) continue;
+		for (let i = ci - W - 1; i <= ci + W + 1; i++) {
+			if (i < 0 || i >= C) continue;
+			const c = j * C + i;
+			if (!mask[c] || small(c)) continue;
+			const dd = (i - ci) ** 2 + (j - cj) ** 2;
+			if (dd < bd) {
+				bd = dd;
+				best = c;
+			}
+		}
+	}
+	return best >= 0 ? best : c0;
+}
+
+/** 整板粗网格上的参考平面：掩码、窄缝切边、铜块、封闭孔洞（含窄缝围成的）包围盒 [x0,y0,x1,y1]（mm） */
+interface CoarsePlane {
+	g: Grid;
+	mask: Uint8Array;
+	cuts: FaceCuts;
+	comp: CompInfo;
+	holes: number[][];
+}
+
+function coarsePlane(board: BoardModel, pl: number, fb: number[], dc: number): CoarsePlane {
+	return cached(board, `coarse#${pl}#${fb.join(',')}#${dc}`, () => {
+		const g = makeGrid(fb[0] * M, fb[1] * M, fb[2] * M, fb[3] * M, dc * M);
+		const geom = geomOf(board, pl);
+		const mask = rasterGeom(g, geom, outlineMaskOf(g, board));
+		const cuts = faceCuts(g, geom, mask);
+		const topo = buildTopology(g, mask, cuts);
+		const holes: number[][] = Array.from({ length: topo.nGroups }, () => [Infinity, Infinity, -Infinity, -Infinity]);
+		for (let n = 0; n < g.nx * g.ny; n++) {
+			const v = topo.nodeVar[n];
+			if (v < topo.nFree) continue;
+			const hb = holes[v - topo.nFree];
+			const i = n % g.nx;
+			const x = fb[0] + i * dc;
+			const y = fb[1] + ((n - i) / g.nx) * dc;
+			if (x < hb[0]) hb[0] = x;
+			if (y < hb[1]) hb[1] = y;
+			if (x > hb[2]) hb[2] = x;
+			if (y > hb[3]) hb[3] = y;
+		}
+		return { g, mask, cuts, comp: compInfo(g, topo), holes };
+	});
+}
+
+/** 多源 BFS（只走未切断的边）：从 starts 到各 goal 的最短路径所经单元的包围盒 [i0,j0,i1,j1]；不可达的 goal 跳过 */
+function corridorBBox(g: Grid, mask: Uint8Array, cuts: FaceCuts, starts: number[], goals: number[]): [number, number, number, number] | null {
+	const { nx } = g;
+	const C = nx - 1;
 	const R = g.ny - 1;
 	const prev = new Int32Array(C * R).fill(-1);
-	prev[start] = start;
 	const queue = new Int32Array(C * R);
 	let head = 0;
 	let tail = 0;
-	queue[tail++] = start;
+	for (const s of starts) {
+		if (s < 0 || prev[s] >= 0) continue;
+		prev[s] = s;
+		queue[tail++] = s;
+	}
+	const go = (n: number, from: number): void => {
+		if (!mask[n] || prev[n] >= 0) return;
+		prev[n] = from;
+		queue[tail++] = n;
+	};
 	while (head < tail) {
 		const c = queue[head++];
 		const i = c % C;
 		const j = (c - i) / C;
-		const nb = [i > 0 ? c - 1 : -1, i < C - 1 ? c + 1 : -1, j > 0 ? c - C : -1, j < R - 1 ? c + C : -1];
-		for (const n of nb) {
-			if (n < 0 || !mask[n] || prev[n] >= 0) continue;
-			prev[n] = c;
-			queue[tail++] = n;
-		}
+		if (i > 0 && !cuts.cutX[j * nx + i]) go(c - 1, c);
+		if (i < C - 1 && !cuts.cutX[j * nx + i + 1]) go(c + 1, c);
+		if (j > 0 && !cuts.cutY[j * C + i]) go(c - C, c);
+		if (j < R - 1 && !cuts.cutY[(j + 1) * C + i]) go(c + C, c);
 	}
-	const bb: [number, number, number, number] = [Infinity, Infinity, -Infinity, -Infinity];
+	let bb: [number, number, number, number] | null = null;
 	for (const gl of goals) {
-		if (prev[gl] < 0) return null;
+		if (gl < 0 || prev[gl] < 0) continue;
+		bb ??= [Infinity, Infinity, -Infinity, -Infinity];
 		let c = gl;
 		for (;;) {
 			const i = c % C;
 			const j = (c - i) / C;
-			bb[0] = Math.min(bb[0], i);
-			bb[1] = Math.min(bb[1], j);
-			bb[2] = Math.max(bb[2], i);
-			bb[3] = Math.max(bb[3], j);
-			if (c === start) break;
+			if (i < bb[0]) bb[0] = i;
+			if (j < bb[1]) bb[1] = j;
+			if (i > bb[2]) bb[2] = i;
+			if (j > bb[3]) bb[3] = j;
+			if (prev[c] === c) break;
 			c = prev[c];
 		}
 	}
 	return bb;
+}
+
+/** 线段到矩形 [x0,y0,x1,y1] 的距离（相交为 0） */
+function segRectDist(ax: number, ay: number, bx: number, by: number, r: number[]): number {
+	// Liang–Barsky：线段有一部分落在矩形内则为 0
+	let t0 = 0;
+	let t1 = 1;
+	const dx = bx - ax;
+	const dy = by - ay;
+	let hit = true;
+	for (const [p, q] of [[-dx, ax - r[0]], [dx, r[2] - ax], [-dy, ay - r[1]], [dy, r[3] - ay]]) {
+		if (p === 0) {
+			if (q < 0) hit = false;
+			continue;
+		}
+		const t = q / p;
+		if (p < 0) t0 = Math.max(t0, t);
+		else t1 = Math.min(t1, t);
+	}
+	if (hit && t0 <= t1) return 0;
+	const ptRect = (x: number, y: number): number => Math.hypot(Math.max(r[0] - x, 0, x - r[2]), Math.max(r[1] - y, 0, y - r[3]));
+	const ptSeg = (x: number, y: number): number => {
+		const L = dx * dx + dy * dy;
+		const t = L > 0 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L)) : 0;
+		return Math.hypot(ax + t * dx - x, ay + t * dy - y);
+	};
+	return Math.min(ptRect(ax, ay), ptRect(bx, by), ptSeg(r[0], r[1]), ptSeg(r[2], r[1]), ptSeg(r[0], r[3]), ptSeg(r[2], r[3]));
+}
+
+/**
+ * 跨缝处回流要绕多远：过 (x,y) 沿缝的走向（取走线法向 (nx,ny)）量空隙两侧各延伸多远，取短的一侧来回 ×2。
+ * 空隙一直通到探测线尽头（板外/铜皮外）的一侧绕不过去；两侧都通 → Infinity（平面在这里被整条切开）。
+ */
+function detourAround(geom: PlaneGeom, x: number, y: number, nx: number, ny: number, L: number, fatHalf: number): number {
+	const cov = segmentCover(geom, x - nx * L, y - ny * L, x + nx * L, y + ny * L, fatHalf);
+	const gaps = complement(cov, 2 * L);
+	for (let q = 0; q < gaps.length; q += 2) {
+		if (gaps[q] > L + 1e-9 || gaps[q + 1] < L - 1e-9) continue;
+		const a = gaps[q] <= 1e-6 ? Infinity : L - gaps[q];
+		const b = gaps[q + 1] >= 2 * L - 1e-6 ? Infinity : gaps[q + 1] - L;
+		return 2 * Math.min(a, b);
+	}
+	return 0;
 }
 
 function emptySolution(g: Grid, z: number): PlaneSolution {

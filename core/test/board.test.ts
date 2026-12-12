@@ -1,9 +1,9 @@
 /**
- * 测试案例 7–10：板级分析流水线（示例板）
- *  7. CLK 跨封闭开槽 → 识别跨分割、ΔL 显著；把开槽缩短到走线外 → 问题消失、ΔL 归零附近
- *  8. DATA 换层且参考面 GND↔3V3 → 第一个换层过孔报"缺回流转移"；补去耦电容后 ΔL 下降
- *  9. MOSI 贴铺铜边缘 → 报"贴边"
- * 10. GOOD 对照走线 → 无高危问题，ΔL ≈ 0
+ * 板级分析流水线（示例板）
+ *  - CLK 跨封闭开槽 → 识别跨分割、ΔL 显著；把开槽缩短到走线外 → 问题消失、ΔL 归零附近
+ *  - DATA 换层且参考面 GND↔3V3 → 第一个换层过孔报"缺回流转移"；补去耦电容后 ΔL 下降
+ *  - MOSI 贴铺铜边缘 → 报"贴边"；GOOD 对照走线 → 无高危问题，ΔL ≈ 0
+ *  - 完全分割、无回流通道、网格收敛、计算区域不截断开槽、窄缝不被网格抹掉、窄槽跨分割
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -59,15 +59,28 @@ test('MOSI 贴铺铜边缘；GOOD 对照无高危问题', () => {
 	assert.ok(Math.abs(good.metrics.deltaLnH!) < 0.3, '对照走线 ΔL 应接近 0');
 });
 
-test('参考平面被完全分割：回流不连通时不给 ΔL 数值', () => {
-	// 把 L2 GND 从开槽处一分为二（贯穿上下板边），CLK 的源端与受端落在两块互不相连的铜皮上
+/** 把 L2 GND 在 x = 20 + shift 处一分为二（缝宽 gap，贯穿上下板边） */
+function splitBoard(gap: number, shift = 0): ReturnType<typeof demoBoard> {
 	const b = demoBoard();
 	const gnd = b.areas.find((a) => a.net === 'GND')!;
 	const antipads = gnd.regions[0].holes.slice(1);
 	const centerX = (ring: number[]): number => ring.filter((_, i) => i % 2 === 0).reduce((s, v) => s + v, 0) / (ring.length / 2);
 	const half = (x0: number, x1: number) => ({ outer: [x0, 0.5, x1, 0.5, x1, 29.5, x0, 29.5], holes: antipads.filter((h) => centerX(h) > x0 && centerX(h) < x1) });
-	gnd.regions = [half(0.5, 19.75), half(20.25, 39.5)];
-	const r = analyzeNet(b, 'CLK');
+	const xm = 20 + shift;
+	gnd.regions = [half(0.5, xm - gap / 2), half(xm + gap / 2, 39.5)];
+	return b;
+}
+
+/** 把 CLK 下方的开槽换成给定矩形 */
+function slotBoard(x0: number, y0: number, x1: number, y1: number): ReturnType<typeof demoBoard> {
+	const b = demoBoard();
+	b.areas.find((a) => a.net === 'GND')!.regions[0].holes[0] = [x0, y0, x1, y0, x1, y1, x0, y1];
+	return b;
+}
+
+test('参考平面被完全分割：回流不连通时不给 ΔL 数值', () => {
+	// CLK 的源端与受端落在两块互不相连的铜皮上
+	const r = analyzeNet(splitBoard(0.5), 'CLK');
 	console.log(`  完全分割：${fmt(r)}；警告：${r.warnings.join('；')}`);
 	assert.ok(r.issues.some((i) => i.kind === 'disconnected' && i.severity === 'high'), '应报回流不连通');
 	assert.equal(r.metrics.deltaLnH, undefined, '回流不连通时 ΔL 不可比，不应给出数值（真机上曾出现负值）');
@@ -93,4 +106,56 @@ test('网格收敛：附加电感不随网格加密漂移', () => {
 	const b = analyzeNet(demoBoard(), 'DATA', { maxNodes: 192 }).metrics.deltaLnH!;
 	console.log(`  DATA：96 节点 ${a.toFixed(3)} nH，192 节点 ${b.toFixed(3)} nH，相差 ${(Math.abs(a / b - 1) * 100).toFixed(1)}%`);
 	assert.ok(Math.abs(a / b - 1) < 0.05, '96 与 192 节点的 ΔL 应相差 <5%（电容本体曾用零宽细丝，自感 ∝ ln(1/d)，不收敛）');
+});
+
+test('计算区域不截断开槽：与整板计算相差 <5%，与哪一端是驱动端无关', () => {
+	// 开槽 y∈[6,21]，走线在 y=18。以前计算区域只到 y≈14，把开槽截成"通到边界的缺口"，回流只能从上端绕，ΔL 偏大 33%
+	const a = analyzeNet(demoBoard(), 'CLK');
+	const g = a.grid;
+	// 整板区域：网格间距相同、原点平移整数格，只差在区域大小
+	const wx0 = g.x0 - Math.ceil((g.x0 + 0.5) / g.d) * g.d;
+	const wy0 = g.y0 - Math.ceil((g.y0 + 0.5) / g.d) * g.d;
+	const n = Math.ceil((40.5 - wx0) / g.d) + 1;
+	const full = analyzeNet(demoBoard(), 'CLK', { window: [wx0, wy0, wx0 + (n - 1) * g.d, 30.5], maxNodes: n, cellsPerH: 1000 });
+	const u2 = demoBoard().pads.find((p) => p.net === 'CLK' && p.designator === 'U2')!;
+	const swapped = analyzeNet(demoBoard(), 'CLK', { driverPadId: u2.id });
+	const dl = a.metrics.deltaLnH!;
+	console.log(`  默认区域 y∈[${g.y0.toFixed(1)}, ${(g.y0 + (g.ny - 1) * g.d).toFixed(1)}] ΔL ${dl.toFixed(3)} nH；整板 ${full.grid.nx}×${full.grid.ny} ΔL ${full.metrics.deltaLnH!.toFixed(3)} nH，相差 ${((dl / full.metrics.deltaLnH! - 1) * 100).toFixed(1)}%；U2 作驱动端 ΔL ${swapped.metrics.deltaLnH!.toFixed(3)} nH`);
+	assert.ok(Math.abs(full.grid.d / g.d - 1) < 1e-6);
+	assert.ok(g.y0 < 6, '计算区域应包住整条开槽');
+	assert.ok(Math.abs(dl / full.metrics.deltaLnH! - 1) < 0.05, '默认区域与整板相差应 <5%');
+	assert.ok(Math.abs(swapped.metrics.deltaLnH! / dl - 1) < 0.005, '换驱动端 ΔL 应不变');
+});
+
+test('窄缝不被网格抹掉：0.3 mm 的分割缝在粗网格、任意对齐下都判为不连通', () => {
+	// 以前按单元中心光栅化，缝比网格窄时一半情况下两侧铜皮被"焊"在一起，ΔL = 0、判优秀
+	const rows: string[] = [];
+	for (const n of [48, 96]) {
+		for (const shift of [0, 0.07, 0.15, 0.23]) {
+			const r = analyzeNet(splitBoard(0.3, shift), 'CLK', { maxNodes: n });
+			rows.push(`${r.grid.d.toFixed(2)}mm/+${shift}:${r.issues.some((i) => i.kind === 'disconnected') ? '不连通' : `ΔL=${r.metrics.deltaLnH?.toFixed(2)}`}`);
+			assert.ok(r.issues.some((i) => i.kind === 'disconnected' && i.severity === 'high'), `网格 ${r.grid.d.toFixed(2)} mm、缝偏移 ${shift} mm 时应判不连通`);
+			assert.equal(r.metrics.deltaLnH, undefined);
+		}
+	}
+	console.log(`  ${rows.join('  ')}`);
+});
+
+test('窄槽：比网格还窄的 0.2 mm 开槽也算跨分割，严重度按回流绕行距离', () => {
+	for (const n of [64, 128]) {
+		const r = analyzeNet(slotBoard(19.9, 6, 20.1, 21), 'CLK', { maxNodes: n });
+		const c = r.issues.find((i) => i.kind === 'split-crossing');
+		console.log(`  0.2 mm 槽，网格 ${r.grid.d.toFixed(3)} mm：跨越 ${c?.lengthMm?.toFixed(3)} mm，绕行 ${c?.detourMm?.toFixed(2)} mm，${c?.severity}；ΔL ${r.metrics.deltaLnH?.toFixed(3)} nH`);
+		assert.ok(c, '应报跨分割');
+		assert.ok(Math.abs(c.lengthMm! - 0.2) < 0.01, '跨越长度按真实缝宽');
+		assert.ok(Math.abs(c.detourMm! - 6) < 0.3, '走线离槽上端 3 mm，回流来回绕行约 6 mm');
+		assert.equal(c.severity, 'high');
+		assert.ok(r.metrics.deltaLnH! > 0.5, '窄槽同样迫使回流绕行');
+	}
+	// 走线正下方 1 mm 见方的小孔：回流就近绕过，只算轻微
+	const small = analyzeNet(slotBoard(19.5, 17.5, 20.5, 18.5), 'CLK');
+	const c = small.issues.find((i) => i.kind === 'split-crossing');
+	console.log(`  1 mm 小孔：绕行 ${c?.detourMm?.toFixed(2)} mm，${c?.severity}；ΔL ${small.metrics.deltaLnH?.toFixed(3)} nH`);
+	assert.ok(c && c.severity === 'low', '小孔应为轻微');
+	assert.ok(Math.abs(c.detourMm! - 1) < 0.05);
 });

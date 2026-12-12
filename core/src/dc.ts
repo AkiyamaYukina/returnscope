@@ -3,7 +3,7 @@
  * 返回各网格边上的电流（A）。均匀铜皮下电流分布与方阻无关。
  */
 import type { Grid } from './grid.ts';
-import type { Topology } from './topology.ts';
+import type { Topology, FaceCuts } from './topology.ts';
 
 export interface DcSource {
 	/** 注入单元索引 */
@@ -30,6 +30,7 @@ export function solveDc(
 	sources: DcSource[],
 	tol = 1e-10,
 	maxIter = 100000,
+	cuts?: FaceCuts,
 ): DcResult {
 	const { nx, ny } = g;
 	const C = nx - 1;
@@ -56,7 +57,9 @@ export function solveDc(
 		}
 	}
 
-	// 邻接位掩码：1 左 2 右 4 下 8 上
+	// 邻接位掩码：1 左 2 右 4 下 8 上（被窄缝切断的边不相邻）
+	const cx = cuts?.cutX;
+	const cy = cuts?.cutY;
 	const nb = new Uint8Array(n);
 	const deg = new Float64Array(n);
 	for (let c = 0; c < n; c++) {
@@ -65,19 +68,19 @@ export function solveDc(
 		const j = (c - i) / C;
 		let m = 0;
 		let k = 0;
-		if (i > 0 && copper[c - 1]) {
+		if (i > 0 && copper[c - 1] && !(cx && cx[j * nx + i])) {
 			m |= 1;
 			k++;
 		}
-		if (i < C - 1 && copper[c + 1]) {
+		if (i < C - 1 && copper[c + 1] && !(cx && cx[j * nx + i + 1])) {
 			m |= 2;
 			k++;
 		}
-		if (j > 0 && copper[c - C]) {
+		if (j > 0 && copper[c - C] && !(cy && cy[j * C + i])) {
 			m |= 4;
 			k++;
 		}
-		if (j < R - 1 && copper[c + C]) {
+		if (j < R - 1 && copper[c + C] && !(cy && cy[(j + 1) * C + i])) {
 			m |= 8;
 			k++;
 		}
@@ -140,13 +143,13 @@ export function solveDc(
 	for (let j = 0; j < R; j++) {
 		for (let i = 1; i < C; i++) {
 			const a = j * C + i - 1;
-			if (copper[a] && copper[a + 1]) fx[j * nx + i] = phi[a] - phi[a + 1];
+			if (copper[a] && copper[a + 1] && !(cx && cx[j * nx + i])) fx[j * nx + i] = phi[a] - phi[a + 1];
 		}
 	}
 	for (let j = 1; j < R; j++) {
 		for (let i = 0; i < C; i++) {
 			const a = (j - 1) * C + i;
-			if (copper[a] && copper[a + C]) fy[j * C + i] = phi[a] - phi[a + C];
+			if (copper[a] && copper[a + C] && !(cy && cy[j * C + i])) fy[j * C + i] = phi[a] - phi[a + C];
 		}
 	}
 	return { fx, fy, iterations: it + 1, ok: true };

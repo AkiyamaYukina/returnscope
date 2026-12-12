@@ -11,7 +11,7 @@
 import { FFT2D, nextPow2 } from './fft.ts';
 import { kernelSpectrum } from './kernel.ts';
 import { type Grid, circulation, rasterizeFilament } from './grid.ts';
-import { buildTopology, type Topology } from './topology.ts';
+import { buildTopology, type Topology, type FaceCuts } from './topology.ts';
 import { solveDc, type DcResult, type DcSource } from './dc.ts';
 
 export const MU0 = 4e-7 * Math.PI;
@@ -27,6 +27,8 @@ export interface PlaneInput {
 	/** 铜厚（m），用于方阻与趋肤效应 */
 	thickness: number;
 	label?: string;
+	/** 比单元还窄的缝切断的网格边（见 cuts.ts） */
+	cuts?: FaceCuts;
 }
 
 export interface CurrentPath {
@@ -142,8 +144,8 @@ export function solve(ctx: SolverContext, planes: PlaneInput[], paths: CurrentPa
 	const maxIter = opts.maxIter ?? 2000;
 
 	// 1) 拓扑 + 直流特解
-	const topos = planes.map((p) => buildTopology(g, p.copper));
-	const dcs = planes.map((p, i) => (opts.dc && opts.dc.length === P ? opts.dc[i] : solveDc(g, p.copper, topos[i], p.sources)));
+	const topos = planes.map((p) => buildTopology(g, p.copper, p.cuts));
+	const dcs = planes.map((p, i) => (opts.dc && opts.dc.length === P ? opts.dc[i] : solveDc(g, p.copper, topos[i], p.sources, undefined, undefined, p.cuts)));
 	T.dc = now() - t0;
 
 	// 2) 外场通量 Φext_i = Σ_j K_{|zi−zj|}∗Γdc_j + Σ_z K_{|zi−z|}∗Γpath_z

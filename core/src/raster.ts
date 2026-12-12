@@ -77,8 +77,8 @@ export function fillDisk(g: Grid, mask: Uint8Array, cx: number, cy: number, radi
 	if (ci >= 0 && cj >= 0 && ci < C && cj < ny - 1 && r < d) mask[cj * C + ci] = value;
 }
 
-/** 带圆头的粗线段（走线） */
-export function fillCapsule(g: Grid, mask: Uint8Array, xa: number, ya: number, xb: number, yb: number, halfWidth: number, value: number, scale = 1): void {
+/** 带圆头的粗线段（走线）。fat：不足半格的细线按半格画，免得细走线在粗网格下断开 */
+export function fillCapsule(g: Grid, mask: Uint8Array, xa: number, ya: number, xb: number, yb: number, halfWidth: number, value: number, scale = 1, fat = true): void {
 	const { x0, y0, d, nx, ny } = g;
 	const C = nx - 1;
 	const X1 = xa * scale;
@@ -93,7 +93,7 @@ export function fillCapsule(g: Grid, mask: Uint8Array, xa: number, ya: number, x
 	const dx = X2 - X1;
 	const dy = Y2 - Y1;
 	const L = dx * dx + dy * dy;
-	const r2 = Math.max(r * r, (d * d) / 4);
+	const r2 = fat ? Math.max(r * r, (d * d) / 4) : r * r;
 	for (let j = j0; j <= j1; j++) {
 		const yc = y0 + (j + 0.5) * d;
 		for (let i = i0; i <= i1; i++) {
