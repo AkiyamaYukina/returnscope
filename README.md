@@ -62,7 +62,7 @@ npm --prefix ext run build:panel
 npm --prefix ext run build
 ```
 
-生成 `ext/build/dist/returnscope_v0.2.0.eext`。在嘉立创EDA 专业版中：**高级 → 扩展管理器 → 导入**，选择该文件。打开一个 PCB 后：
+生成 `ext/build/dist/returnscope_v0.4.0.eext`。在嘉立创EDA 专业版中：**高级 → 扩展管理器 → 导入**，选择该文件。打开一个 PCB 后：
 
 - 顶部菜单 **回流透视 → 画布叠加显示（OSD）开/关**：在画布上点选走线，回流分布直接画在板子上；左上角的控制条可调频率、透明度、参考平面，可查看问题并定位。
 - 顶部菜单 **回流透视 → 打开回流透视面板**：独立窗口的详细视图。
