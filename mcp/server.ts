@@ -13,11 +13,24 @@ import { CLASS_TAG, signalClass } from '../core/src/explain.ts';
 import { optimizeNet } from '../core/src/optimize.ts';
 import { loadBoard, type Loaded } from '../cli/load.ts';
 import { TOOL, htmlReport, rowOf, scanBoard } from '../cli/report.ts';
+import { DEFAULT_WAVE, emissionSpectrum, spectrumVerdict, type Waveform } from '../core/src/spectrum.ts';
 
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
 const project = { type: 'string', description: '嘉立创EDA 专业版工程文件的绝对路径（.epro2，或解压出的 .epru），也可以是板模型 .json' };
 const pcb = { type: 'string', description: '工程里有多块 PCB 时指定 PCB 名称或 uuid（可省略，缺省第一块）' };
+const waveProps = {
+	clock_mhz: { type: 'number', description: '辐射估算：信号基频 MHz（缺省 50）' },
+	rise_ns: { type: 'number', description: '辐射估算：上升时间 ns（缺省 1）' },
+	current_ma: { type: 'number', description: '辐射估算：电流峰值 mA（缺省 1）' },
+};
+const waveOf = (args: Record<string, unknown>): Waveform => {
+	const pos = (k: string, scale: number, d: number): number => {
+		const v = Number(args[k]);
+		return args[k] !== undefined && v > 0 ? v * scale : d;
+	};
+	return { f0: pos('clock_mhz', 1e6, DEFAULT_WAVE.f0), tr: pos('rise_ns', 1e-9, DEFAULT_WAVE.tr), ipk: pos('current_ma', 1e-3, DEFAULT_WAVE.ipk) };
+};
 const TOOLS = [
 	{
 		name: 'list_nets',
@@ -28,8 +41,8 @@ const TOOLS = [
 	{
 		name: 'analyze_return_path',
 		title: '分析一条网络的回流路径',
-		description: '在参考平面上求解这条网络的高频回流电流分布，给出结论（优秀 / 良好 / 一般 / 较差）、附加环路电感 ΔL、环路面积，以及每个问题的位置、原因和带具体数字的改法（跨分割、换层缺回流通道、贴边、下方没铜等）。坐标单位 mm，相对编辑器画布原点。',
-		inputSchema: { type: 'object', properties: { project, pcb, net: { type: 'string', description: '网络名，例如 USB_DP、CLK' } }, required: ['project', 'net'] },
+		description: '在参考平面上求解这条网络的高频回流电流分布，给出结论（优秀 / 良好 / 一般 / 较差）、附加环路电感 ΔL、环路面积，以及每个问题的位置、原因和带具体数字的改法（跨分割、换层缺回流通道、贴边、下方没铜等）；再按给定的信号（缺省 50 MHz 方波、上升 1 ns、峰值 1 mA）估算各次谐波的辐射，对照 CISPR 32 B 类 3 m 限值。坐标单位 mm，相对编辑器画布原点。',
+		inputSchema: { type: 'object', properties: { project, pcb, net: { type: 'string', description: '网络名，例如 USB_DP、CLK' }, ...waveProps }, required: ['project', 'net'] },
 	},
 	{
 		name: 'scan_board',
@@ -72,16 +85,20 @@ function callTool(name: string, args: Record<string, unknown>, progress?: (done:
 		const net = String(args.net ?? '');
 		const t = Date.now();
 		const a = analyzeNet(L.board, net, { maxNodes: 128 });
-		const r = rowOf(a, 128, Date.now() - t);
+		const wave = waveOf(args);
+		const r = rowOf(a, 128, Date.now() - t, wave);
+		const sp = emissionSpectrum(a.metrics, wave);
 		const issues = r.issues.map((i) => ({ ...i, ...at(i.x, i.y) }));
 		const text = [
 			`${r.net}：${r.verdict}（${CLASS_TAG[r.class]?.text ?? ''}）—— ${r.summary}`,
-			`附加环路电感 ΔL ${f(r.deltaLnH)} nH，环路面积 ${f(r.loopAreaMm2, 1)} mm²，线缆辐射估算 ${f(r.emiCm100MHzPerMa, 1)} dBμV/m（100 MHz、每 mA）`,
+			`附加环路电感 ΔL ${f(r.deltaLnH)} nH，环路面积 ${f(r.loopAreaMm2, 1)} mm²`,
+			sp.worst ? `辐射估算：${spectrumVerdict(sp)}` : '',
 			`参考平面：${a.refs.map((x) => `${x.layerName} → ${x.refs.map((y) => `${y.name}${y.net ? `（${y.net}）` : ''} ${Math.round(y.fraction * 100)}%`).join(' + ')}`).join('；') || '无'}`,
 			...issues.filter((i) => i.severity !== 'low').map((i, k) => `${k + 1}. ${i.title}（${i.severity === 'high' ? '严重' : '注意'}）@ (${i.x}, ${i.y}) mm：${i.message}。怎么改：${i.fix}`),
 			...a.warnings.filter((w) => !w.startsWith('网格')).map((w) => `提示：${w}`),
-		].join('\n');
-		return { text, data: { ...r, issues, refs: a.refs, warnings: a.warnings } };
+		].filter(Boolean).join('\n');
+		const harmonics = sp.lines.map((l) => ({ mhz: +(l.f / 1e6).toFixed(3), n: l.n, currentMa: +(l.current * 1e3).toPrecision(3), dBuVm: +l.e.toFixed(1), limit: l.limit, marginDb: +l.margin.toFixed(1) }));
+		return { text, data: { ...r, issues, refs: a.refs, warnings: a.warnings, wave: { clockMHz: wave.f0 / 1e6, riseNs: wave.tr * 1e9, currentMa: wave.ipk * 1e3 }, harmonics } };
 	}
 	if (name === 'scan_board') {
 		const nets = Array.isArray(args.nets) ? args.nets.map(String) : undefined;

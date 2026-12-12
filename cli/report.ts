@@ -6,6 +6,7 @@ import { analyzeNet, listSignalNets, type NetAnalysis } from '../core/src/analyz
 import type { BoardModel } from '../core/src/board.ts';
 import { CLASS_TAG, DL_LEVEL, ISSUE_TEXT, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, esc, fixFor, levelFrom, signalClass, verdict, type SignalClass, type VerdictLevel } from '../core/src/explain.ts';
 import { heatBitmap, logoMark } from '../core/src/viz.ts';
+import { DEFAULT_WAVE, SPECTRUM_TIP_JS, emissionSpectrum, fmtCurrent, spectrumSvg, spectrumTableHtml, spectrumVerdict, type Waveform } from '../core/src/spectrum.ts';
 import { encodePng } from './png.ts';
 
 export const TOOL = { name: 'returnscope', version: '0.4.0' };
@@ -33,6 +34,8 @@ export interface NetRow {
 	loopAreaMm2?: number;
 	/** 线缆共模辐射估算（100 MHz、每 mA，dBμV/m） */
 	emiCm100MHzPerMa?: number;
+	/** 按报告的信号假设（wave）估算的谐波辐射：最接近或超出 CISPR 32 B 类限值最多的一处 */
+	emission?: { worstMHz: number; harmonic: number; marginDb: number; maxIpkMa: number };
 	high: number;
 	medium: number;
 	low: number;
@@ -49,6 +52,8 @@ export interface ScanReport {
 	rows: NetRow[];
 	counts: Record<VerdictLevel, number>;
 	thresholdsNh: typeof DL_LEVEL;
+	/** 辐射估算假设的信号：基频 Hz、上升时间 s、电流峰值 A */
+	wave: Waveform;
 	warnings: string[];
 	ms: number;
 }
@@ -56,8 +61,9 @@ export interface ScanReport {
 const RANK: Record<VerdictLevel, number> = { bad: 0, warn: 1, ok: 2, good: 3, na: 4 };
 const CRANK: Record<SignalClass, number> = { fast: 0, other: 1, slow: 2, power: 3 };
 
-export function rowOf(a: NetAnalysis, maxNodes: number, ms: number): NetRow {
+export function rowOf(a: NetAnalysis, maxNodes: number, ms: number, wave: Waveform = DEFAULT_WAVE): NetRow {
 	const v = verdict(a);
+	const sp = emissionSpectrum(a.metrics, wave);
 	const high = a.issues.filter((i) => i.severity === 'high').length;
 	const medium = a.issues.filter((i) => i.severity === 'medium').length;
 	return {
@@ -70,6 +76,7 @@ export function rowOf(a: NetAnalysis, maxNodes: number, ms: number): NetRow {
 		deltaLnH: a.metrics.deltaLnH,
 		loopAreaMm2: a.metrics.loopAreaMm2,
 		emiCm100MHzPerMa: a.metrics.emiCm100MHzPerMa,
+		emission: sp.worst ? { worstMHz: sp.worst.f / 1e6, harmonic: sp.worst.n, marginDb: +sp.worst.margin.toFixed(2), maxIpkMa: +(sp.maxIpk! * 1e3).toPrecision(3) } : undefined,
 		high,
 		medium,
 		low: a.issues.length - high - medium,
@@ -90,6 +97,8 @@ export interface ScanOptions {
 	/** 最差的前几条用 128 节点精算并保留完整分析（HTML 报告画图用），默认 10 */
 	detail?: number;
 	onProgress?: (done: number, total: number, net: string) => void;
+	/** 辐射估算假设的信号，默认 50 MHz 方波、上升 1 ns、峰值 1 mA */
+	wave?: Waveform;
 }
 
 /** 全板体检（高频极限）：返回报告与精算过的若干条完整分析 */
@@ -100,7 +109,7 @@ export function scanBoard(board: BoardModel, o: ScanOptions = {}): { report: Sca
 	nets.forEach((net, k) => {
 		const t = Date.now();
 		try {
-			rows.push(rowOf(analyzeNet(board, net, { maxNodes: o.maxNodes ?? 80 }), o.maxNodes ?? 80, Date.now() - t));
+			rows.push(rowOf(analyzeNet(board, net, { maxNodes: o.maxNodes ?? 80 }), o.maxNodes ?? 80, Date.now() - t, o.wave));
 		}
 		catch (e) {
 			rows.push({ net, level: 'na', verdict: '无法评估', summary: `分析失败：${(e as Error).message}`, class: signalClass(net), ok: false, high: 0, medium: 0, low: 0, issues: [], maxNodes: o.maxNodes ?? 80, ms: Date.now() - t });
@@ -114,7 +123,7 @@ export function scanBoard(board: BoardModel, o: ScanOptions = {}): { report: Sca
 		const t = Date.now();
 		const a = analyzeNet(board, r.net, { maxNodes: 128 });
 		details.push(a);
-		rows[rows.findIndex((x) => x.net === r.net)] = rowOf(a, 128, Date.now() - t);
+		rows[rows.findIndex((x) => x.net === r.net)] = rowOf(a, 128, Date.now() - t, o.wave);
 	}
 	const counts: Record<VerdictLevel, number> = { bad: 0, warn: 0, ok: 0, good: 0, na: 0 };
 	for (const r of rows) counts[r.level]++;
@@ -125,6 +134,7 @@ export function scanBoard(board: BoardModel, o: ScanOptions = {}): { report: Sca
 		rows: sortRows(rows),
 		counts,
 		thresholdsNh: DL_LEVEL,
+		wave: o.wave ?? DEFAULT_WAVE,
 		warnings: [],
 		ms: Date.now() - t0,
 	};
@@ -203,6 +213,7 @@ export function htmlReport(rep: ScanReport, details: NetAnalysis[], origin = { x
 <p class="sum">${esc(r.summary)}</p>
 <p class="kv">附加电感 ΔL <b>${f(r.deltaLnH)} nH</b> · 环路面积 <b>${f(r.loopAreaMm2, 1)} mm²</b> · 线缆辐射估算 <b>${f(r.emiCm100MHzPerMa, 1)} dBμV/m</b>（100 MHz、每 mA）</p>
 ${netFigure(a)}
+${spectrumBlock(a, rep.wave)}
 ${iss.length ? `<table class="iss"><thead><tr><th>#</th><th>问题</th><th>位置（mm，相对画布原点）</th><th>怎么改</th></tr></thead><tbody>${iss.map((i) => `<tr><td>${r.issues.indexOf(i) + 1}</td><td><b>${esc(i.title)}</b> <em class="${i.severity}">${SEV_WORD[i.severity]}</em><br><span class="dim">${esc(i.message)}</span></td><td class="num">${pos(i.x, i.y)}</td><td>${esc(i.fix)}</td></tr>`).join('')}</tbody></table>` : '<p class="dim">没有严重或注意级的问题；ΔL 来自换层等常规做法。</p>'}
 </section>`;
 	}).join('\n');
@@ -219,12 +230,24 @@ a{color:#8fd3ff;text-decoration:none}.msg{color:#a9b5c2}.card{background:#121a24
 .fig{margin:8px 0 10px}.img{position:relative;max-width:640px}.img img{width:100%;display:block;image-rendering:auto;border-radius:8px}.img svg{position:absolute;inset:0;width:100%;height:100%}
 figcaption{font-size:12px;color:#8b98a5;margin-top:4px}em.high{color:#ff6b6b;font-style:normal}em.medium{color:#ffb347;font-style:normal}
 .note{font-size:12px;color:#8b98a5;border-top:1px solid #232c37;margin-top:28px;padding-top:10px}
+.sp{margin:6px 0 12px}.sp h4{margin:0 0 2px;font-size:13px;color:#eef3f8}.sp .kv{margin:0 0 4px}.sp-chart{width:100%;max-width:640px;height:auto;display:block}
+.sp-pt{cursor:default;outline:none}.sp-pt:hover circle+circle,.sp-pt:focus circle+circle{stroke:#eef3f8}
+.sp-table summary{cursor:pointer;color:#8b98a5;font-size:12px;margin-top:2px}.sp-table table{max-width:640px;margin-top:4px}.sp-table td,.sp-table th{padding:2px 8px}
 </style></head><body><main>
 <header>${logoMark('logo')}<div><h1>回流透视报告<small>${esc(rep.board.name)}</small></h1><div class="dim">${rep.board.layers.length} 层（${rep.board.layers.map((l) => esc(l.name)).join(' / ')}）· 板厚 ${rep.board.thicknessMm.toFixed(2)} mm · ${rep.board.signalNets} 条信号网络 · 高频极限 · 用时 ${(rep.ms / 1000).toFixed(1)} s</div></div></header>
 <h2>结论</h2><p>${chip('bad', c.bad)}${chip('warn', c.warn)}${chip('ok', c.ok)}${chip('good', c.good)}${c.na ? chip('na', c.na) : ''}</p>
 ${rep.warnings.length ? `<p class="dim">读板提示：${esc(rep.warnings.join('；'))}</p>` : ''}
 <h2>最需要先看的网络</h2>${detail || '<p class="dim">没有"较差"或"一般"的网络。</p>'}
 <h2>全部网络</h2><table><thead><tr><th>结论</th><th>网络</th><th>类型</th><th>ΔL (nH)</th><th>环路面积 (mm²)</th><th>首要问题 / 结论</th></tr></thead><tbody>${rep.rows.map(rowHtml).join('')}</tbody></table>
-<p class="note">ΔL：与"同样的端点、下方是完整铜皮、换层处紧挨着就有回流过孔"的理想情况相比多出来的环路电感。分档：&lt; ${DL_LEVEL.ok} nH 优秀，&lt; ${DL_LEVEL.warn} 良好，&lt; ${DL_LEVEL.bad} 一般，≥ ${DL_LEVEL.bad} 较差；有严重问题直接判较差，低速与电源走线最高判一般。体检用 80 节点网格，展开的几条按 128 节点精算。辐射估算只给量级。由 ${TOOL.name} ${TOOL.version} 生成 · <a href="https://github.com/AkiyamaYukina/returnscope">github.com/AkiyamaYukina/returnscope</a></p>
-</main></body></html>`;
+<p class="note">ΔL：与"同样的端点、下方是完整铜皮、换层处紧挨着就有回流过孔"的理想情况相比多出来的环路电感。分档：&lt; ${DL_LEVEL.ok} nH 优秀，&lt; ${DL_LEVEL.warn} 良好，&lt; ${DL_LEVEL.bad} 一般，≥ ${DL_LEVEL.bad} 较差；有严重问题直接判较差，低速与电源走线最高判一般。体检用 80 节点网格，展开的几条按 128 节点精算。辐射估算按 ${esc(waveText(rep.wave))} 的电流、1 m 线缆、3 m 法估算，只给量级和改前改后的变化，不能替代实测。由 ${TOOL.name} ${TOOL.version} 生成 · <a href="https://github.com/AkiyamaYukina/returnscope">github.com/AkiyamaYukina/returnscope</a></p>
+</main><script>${SPECTRUM_TIP_JS}</script></body></html>`;
+}
+
+const waveText = (w: Waveform): string => `${+(w.f0 / 1e6).toPrecision(3)} MHz 方波、上升 ${+(w.tr * 1e9).toPrecision(2)} ns、峰值 ${fmtCurrent(w.ipk)}`;
+
+/** 一条网络的谐波辐射估算对照 CISPR 32 B 类：一句话结论 + 图 + 数据表 */
+function spectrumBlock(a: NetAnalysis, wave: Waveform): string {
+	const sp = emissionSpectrum(a.metrics, wave);
+	if (!sp.lines.length) return '';
+	return `<div class="sp"><h4>辐射估算对照 CISPR 32 B 类限值（3 m）</h4><p class="kv">${esc(spectrumVerdict(sp))}</p>${spectrumSvg(sp)}${spectrumTableHtml(sp)}</div>`;
 }

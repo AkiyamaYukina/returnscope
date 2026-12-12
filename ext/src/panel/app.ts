@@ -12,6 +12,7 @@ import type { NetAnalysis, Issue } from '../../../core/src/analyze.ts';
 
 import { FREQS, FREQ_LABEL, logoMark, osdColor } from '../shared/viz.ts';
 import { ISSUE_TEXT, METRIC_HELP, SEV_WORD, VERDICT_COLOR, VERDICT_LABEL, dlClass, esc, fixFor, levelFrom, verdict, type VerdictLevel } from '../shared/explain.ts';
+import { DEFAULT_WAVE, emissionSpectrum, installSpectrumTips, spectrumSvg, spectrumTableHtml, spectrumVerdict, type Waveform } from '../../../core/src/spectrum.ts';
 
 const PRECISION: Record<string, number> = { fast: 96, std: 128, fine: 192, ultra: 256 };
 const params = new URLSearchParams(location.search);
@@ -67,6 +68,10 @@ function buildDom(): void {
 		</section>
 		<aside>
 			<div class="card" id="metrics"></div>
+			<div class="card" id="spCard"><h3>辐射估算对照 CISPR 32 B 类<small>3 m</small></h3>
+				<div class="sp-in"><label>基频 <input id="spF" type="number" min="0.01" step="any"> MHz</label><label>上升 <input id="spT" type="number" min="0.01" step="any"> ns</label><label>峰值 <input id="spI" type="number" min="0.001" step="any"> mA</label></div>
+				<p id="spText" class="sp-text"></p><div id="spChart"></div><div id="spTable"></div>
+				<p class="note">按梯形波电流估算各次谐波，取"ΔL 压降驱动 1 m 线缆"的共模与板上环路的差模里较大的。只给量级和改前改后的变化，不能替代实测；实际电流取决于驱动与负载，可按自己的信号改上面三个数。</p></div>
 			<div class="card"><h3>层叠与参考平面</h3><div id="stack"></div><p class="cap">图：层叠截面，上面是顶层。红框是信号所在层，蓝框是回流参考层，百分比是回流分到这一层的比例。</p></div>
 			<div class="card issues"><h3>问题 <span id="icount"></span></h3><ol id="issues"></ol></div>
 		</aside>
@@ -173,6 +178,7 @@ function render(a: NetAnalysis): void {
 		<div class="kv"><span title="${esc(METRIC_HELP.emiDm)}">板上环路辐射（下限）</span><b>${emi === undefined ? '—' : `${emi.toFixed(1)} dBμV/m`}</b></div>
 		<p class="note">附加电感 ΔL：和"同样的端点、下方是完整铜皮、换层处就近回流"的理想情况相比多出来的部分，只反映布局本身的问题。辐射按 100 MHz、每 1 mA 谐波电流、3 m 处估算（线缆按 1 m），B 类限值 40 dBμV/m；接了线缆通常由线缆辐射主导。鼠标停在各项上有解释。</p>`;
 	renderStack(a);
+	renderSpectrum(a);
 	// 问题
 	$('#icount').textContent = a.issues.length ? `(${a.issues.length})` : '';
 	$('#issues').innerHTML = a.issues.length
@@ -316,7 +322,60 @@ async function sweep(): Promise<void> {
 	$('#sweep').textContent = '▶ 扫频';
 }
 
+// ---- 辐射估算（谐波谱对照 CISPR 32 B 类） ----
+const WAVE_KEY = 'returnscope.wave';
+function loadWave(): Waveform {
+	try {
+		const w = JSON.parse(localStorage.getItem(WAVE_KEY) ?? '') as Waveform;
+		if (w.f0 > 0 && w.tr > 0 && w.ipk > 0) return { f0: w.f0, tr: w.tr, ipk: w.ipk };
+	}
+	catch {
+		// 没存过或读不了：用缺省
+	}
+	return { ...DEFAULT_WAVE };
+}
+let wave = DEFAULT_WAVE;
+
+function renderSpectrum(a: NetAnalysis): void {
+	const sp = emissionSpectrum(a.metrics, wave);
+	if (!sp.lines.length) {
+		$('#spText').textContent = a.metrics.deltaLnH === undefined ? '这条网络的回流不完整（不连通或换层处没有回流通道），附加电感不可算，无法估算辐射。' : '这条网络没有可用的回流指标。';
+		$('#spChart').innerHTML = '';
+		$('#spTable').innerHTML = '';
+		return;
+	}
+	$('#spText').textContent = spectrumVerdict(sp);
+	$('#spChart').innerHTML = spectrumSvg(sp, { width: 306, height: 200 });
+	$('#spTable').innerHTML = spectrumTableHtml(sp, true);
+}
+
+function bindSpectrum(): void {
+	wave = loadWave();
+	const inputs: Array<[string, keyof Waveform, number]> = [['#spF', 'f0', 1e6], ['#spT', 'tr', 1e-9], ['#spI', 'ipk', 1e-3]];
+	for (const [sel, key, scale] of inputs) {
+		const el = $<HTMLInputElement>(sel);
+		el.value = String(+((wave[key] ?? 0) / scale).toPrecision(4));
+		el.addEventListener('change', () => {
+			const v = Number(el.value);
+			if (!(v > 0)) {
+				el.value = String(+((wave[key] ?? 0) / scale).toPrecision(4));
+				return;
+			}
+			wave = { ...wave, [key]: v * scale };
+			try {
+				localStorage.setItem(WAVE_KEY, JSON.stringify(wave));
+			}
+			catch {
+				// 存不了就只在本次生效
+			}
+			if (S.analysis) renderSpectrum(S.analysis);
+		});
+	}
+	installSpectrumTips();
+}
+
 function bindControls(): void {
+	bindSpectrum();
 	$<HTMLSelectElement>('#net').addEventListener('change', (e) => selectNet((e.target as HTMLSelectElement).value));
 	$<HTMLInputElement>('#follow').addEventListener('change', (e) => {
 		S.follow = (e.target as HTMLInputElement).checked;

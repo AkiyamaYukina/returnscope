@@ -74,3 +74,16 @@ td.msg { color: #9aa7b4; max-width: 380px; overflow: hidden; text-overflow: elli
 .issues li .fix:before { content: "怎么改："; color: #2ecc71; font-weight: 600; }
 .issues li em { font-style: normal; font-size: 10.5px; color: #8b98a5; }
 .modal .cap { margin: 0 0 8px; }
+
+/* 辐射估算 */
+#spCard { --sp-surface: #0f141a; --sp-grid: #1f262e; }
+.sp-in { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: #9aa7b4; }
+.sp-in input { width: 54px; background: #0b0f14; color: #e6edf3; border: 1px solid #2b3747; border-radius: 4px; padding: 1px 4px; font: inherit; }
+.sp-text { margin: 6px 0 2px; font-size: 12px; line-height: 1.5; color: #d7dee7; }
+.sp-chart { width: 100%; height: auto; display: block; }
+.sp-pt { outline: none; }
+.sp-pt:hover circle + circle, .sp-pt:focus circle + circle { stroke: #eef3f8; }
+.sp-table summary { cursor: pointer; color: #8b98a5; font-size: 11px; }
+.sp-table table { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 2px; }
+.sp-table th, .sp-table td { padding: 1px 4px; text-align: right; border-bottom: 1px solid #1f262e; }
+.sp-table th { color: #7d8b99; font-weight: normal; }

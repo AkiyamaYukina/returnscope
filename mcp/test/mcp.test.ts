@@ -37,6 +37,8 @@ test('MCP 服务：握手、列出工具、分析一条网络、找修复位置�
 		assert.equal(clk.result.isError, false);
 		assert.equal(clk.result.structuredContent.level, 'bad');
 		assert.match(clk.result.content[0].text, /跨分割（严重）/);
+		assert.match(clk.result.content[0].text, /辐射估算：按 50 MHz、上升 1 ns、峰值 1 mA 估算，150 MHz（3 次谐波）超出 B 类限值/);
+		assert.equal(clk.result.structuredContent.harmonics.length, 10, '30 MHz–1 GHz 内 50 MHz 方波的 1–19 次奇次谐波');
 		const fix = await call('tools/call', { name: 'optimize_stitching', arguments: { project: example, net: 'DATA' } });
 		console.log(fix.result.content[0].text.split('\n').map((l: string) => `  ${l}`).join('\n'));
 		assert.ok(fix.result.structuredContent.fixes.length >= 1);

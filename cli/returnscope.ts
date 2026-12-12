@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import { analyzeNet } from '../core/src/analyze.ts';
 import { loadBoard } from './load.ts';
 import { TOOL, htmlReport, markdownSummary, rowOf, scanBoard, textSummary } from './report.ts';
+import { DEFAULT_WAVE, emissionSpectrum, spectrumVerdict, type Waveform } from '../core/src/spectrum.ts';
 
 const HELP = `回流透视 ReturnScope ${TOOL.version} —— PCB 回流体检（命令行）
 
@@ -23,6 +24,9 @@ const HELP = `回流透视 ReturnScope ${TOOL.version} —— PCB 回流体检�
   --html <文件>          写 HTML 报告（自包含，可直接发给别人看）
   --summary <文件>       追加 Markdown 摘要（GitHub Actions 里传 $GITHUB_STEP_SUMMARY）
   --fail-on <bad|warn>   有"较差"（或"一般"及更差）的网络时以退出码 1 结束，给 CI 用
+  --clock <MHz>          辐射估算假设的信号基频（缺省 50）
+  --rise <ns>            上升时间（缺省 1）
+  --current <mA>         电流峰值（缺省 1）
   --quiet                不打印进度
   -h, --help             显示本帮助
 
@@ -66,6 +70,21 @@ function main(): number {
 	}
 	const one = (k: string): string | undefined => opts[k]?.[opts[k].length - 1];
 	const quiet = !!opts.quiet;
+	const num = (k: string, scale: number, dflt: number): number => {
+		const v = one(k);
+		if (v === undefined) return dflt;
+		const n = Number(v);
+		if (!(n > 0)) throw new Error(`--${k} 要一个正数`);
+		return n * scale;
+	};
+	let wave: Waveform;
+	try {
+		wave = { f0: num('clock', 1e6, DEFAULT_WAVE.f0), tr: num('rise', 1e-9, DEFAULT_WAVE.tr), ipk: num('current', 1e-3, DEFAULT_WAVE.ipk) };
+	}
+	catch (e) {
+		console.error((e as Error).message);
+		return 2;
+	}
 	let loaded: ReturnType<typeof loadBoard>;
 	try {
 		loaded = loadBoard(file, one('pcb'));
@@ -86,13 +105,14 @@ function main(): number {
 		const rows = opts.net.map((net) => {
 			const t = Date.now();
 			const a = analyzeNet(board, net, { maxNodes: nodes });
-			return rowOf(a, nodes, Date.now() - t);
-		});
-		for (const r of rows) {
+			const r = rowOf(a, nodes, Date.now() - t, wave);
+			const sp = emissionSpectrum(a.metrics, wave);
 			console.log(`\n${r.verdict}  ${r.net}  ${r.summary}`);
 			console.log(`  附加电感 ΔL ${r.deltaLnH?.toFixed(2) ?? '—'} nH，环路面积 ${r.loopAreaMm2?.toFixed(1) ?? '—'} mm²，用时 ${(r.ms / 1000).toFixed(1)} s`);
+			if (sp.worst) console.log(`  辐射：${spectrumVerdict(sp)}`);
 			r.issues.filter((i) => i.severity !== 'low').forEach((i, k) => console.log(`  ${k + 1}. ${i.title}（${i.severity === 'high' ? '严重' : '注意'}）@ (${(i.x - origin.x).toFixed(2)}, ${(i.y - origin.y).toFixed(2)}) mm：${i.message}\n     怎么改：${i.fix}`));
-		}
+			return r;
+		});
 		if (one('json')) fs.writeFileSync(one('json')!, JSON.stringify({ tool: TOOL, board: board.name, rows }, null, 1));
 		const fail = one('fail-on');
 		return rows.some((r) => r.level === 'bad' || (fail === 'warn' && r.level === 'warn')) && fail ? 1 : 0;
@@ -103,6 +123,7 @@ function main(): number {
 	const { report, details } = scanBoard(board, {
 		maxNodes: Number(one('nodes') ?? 80),
 		detail: Number(one('detail') ?? 10),
+		wave,
 		onProgress: (done, total, net) => {
 			if (quiet || Date.now() - last < 1000) return;
 			last = Date.now();
