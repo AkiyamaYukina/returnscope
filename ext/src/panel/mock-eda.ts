@@ -36,6 +36,10 @@ export interface MockHost {
 	/** 记录到的画布定位调用 */
 	navigations: Array<[number, number, number, number]>;
 	created: Obj[];
+	/** 写回接口的调用记录（命令组的开、提交、回滚） */
+	groups: string[];
+	/** 让下一次放置元件失败（测回滚） */
+	failNextPlace: () => void;
 }
 
 export function makeMockEda(board: BoardModel): MockHost {
@@ -43,9 +47,14 @@ export function makeMockEda(board: BoardModel): MockHost {
 	const storage = new Map<string, unknown>();
 	const navigations: MockHost['navigations'] = [];
 	const created: Obj[] = [];
+	const groups: string[] = [];
+	let failPlace = false;
+	let mark = -1;
 	let selectedNet = '';
 
-	const lines = board.tracks.map((t) => prim('Line', t.id, { Net: t.net, Layer: t.layer, StartX: mil(t.x1), StartY: mil(t.y1), EndX: mil(t.x2), EndY: mil(t.y2), LineWidth: mil(t.width) }));
+	const baseLines = board.tracks.map((t) => prim('Line', t.id, { Net: t.net, Layer: t.layer, StartX: mil(t.x1), StartY: mil(t.y1), EndX: mil(t.x2), EndY: mil(t.y2), LineWidth: mil(t.width) }));
+	const lines = baseLines;
+	const allLines = (): Obj[] => [...lines, ...created.filter((c) => (c.getState_PrimitiveType as () => string)() === 'Line')];
 	// 板框：外框拆成独立线段（检验"线段成环"），板内开槽用闭合折线
 	const outlinePolylines: Obj[] = [];
 	board.outline.forEach((r, i) => {
@@ -72,6 +81,29 @@ export function makeMockEda(board: BoardModel): MockHost {
 		});
 	const padById = new Map(board.pads.map((p) => [p.id, p]));
 	const comps = board.components.map((c) => prim('Component', c.id, { Designator: c.designator, Layer: c.layer, X: mil(c.x), Y: mil(c.y) }));
+	/** 写回放的元件：0402 封装，两个焊盘沿旋转方向相距 0.96 mm，网络可改 */
+	const placedPins = new Map<string, Obj[]>();
+	const placeComponent = (layer: number, x: number, y: number, rot: number): Obj => {
+		const n = created.filter((c) => (c.getState_PrimitiveType as () => string)() === 'Component').length + 1;
+		const id = `newcomp${n}`;
+		const comp = prim('Component', id, { Designator: `C${900 + n}`, Layer: layer, X: x, Y: y });
+		const th = (rot * Math.PI) / 180;
+		const pins = [-1, 1].map((sgn, k) => {
+			let net = '';
+			const px = x + sgn * mil(0.48) * Math.cos(th);
+			const py = y + sgn * mil(0.48) * Math.sin(th);
+			const pin: Obj = {
+				...prim('ComponentPad', `${id}_p${k + 1}`, { Layer: layer, X: px, Y: py, Rotation: rot, Pad: ['RECT', mil(0.56), mil(0.62), 0], Hole: null, PadNumber: String(k + 1) }),
+				getState_Net: () => net,
+			};
+			pin.toAsync = () => ({ setState_Net: (v?: string) => { net = v ?? ''; }, done: async () => true });
+			return pin;
+		});
+		placedPins.set(id, pins);
+		comp.getAllPins = async () => pins;
+		created.push(comp);
+		return comp;
+	};
 	const freePads = board.pads.filter((p) => !p.componentId).map(padPrim);
 	const pours = board.areas.filter((a) => a.kind === 'pour').map((a) => ({
 		// 边框（mil）：比填充结果外扩 0.5 mm 的矩形；填充结果按真机行为用 10 mil 单位
@@ -95,7 +127,14 @@ export function makeMockEda(board: BoardModel): MockHost {
 			getAllLayers: async () => board.stackup.copper.map((c) => ({ id: c.id, name: c.name, type: c.kind === 'plane' ? 'PLANE' : 'SIGNAL', layerStatus: 1 })),
 			getStackup: async () => ({ layers: stackLayers, totalThickness: mil(board.stackup.totalThickness), unit: 'mil' }),
 		},
-		pcb_PrimitiveLine: { getAll: async () => lines },
+		pcb_PrimitiveLine: {
+			getAll: async () => allLines(),
+			create: async (net: string, layer: number, x1: number, y1: number, x2: number, y2: number, w = 10) => {
+				const l = prim('Line', `newline${created.length + 1}`, { Net: net, Layer: layer, StartX: x1, StartY: y1, EndX: x2, EndY: y2, LineWidth: w });
+				created.push(l);
+				return l;
+			},
+		},
 		pcb_PrimitiveArc: { getAll: async () => [] },
 		pcb_PrimitivePolyline: { getAll: async () => outlinePolylines },
 		pcb_PrimitiveVia: {
@@ -108,19 +147,45 @@ export function makeMockEda(board: BoardModel): MockHost {
 			},
 		},
 		pcb_PrimitiveComponent: {
-			getAll: async () => comps,
-			getAllPinsByPrimitiveId: async (id: string) => board.components.find((c) => c.id === id)?.padIds.map((pid) => padPrim(padById.get(pid)!)) ?? [],
+			getAll: async () => [...comps, ...created.filter((c) => (c.getState_PrimitiveType as () => string)() === 'Component')],
+			getAllPinsByPrimitiveId: async (id: string) => placedPins.get(id) ?? board.components.find((c) => c.id === id)?.padIds.map((pid) => padPrim(padById.get(pid)!)) ?? [],
+			create: async (device: { uuid: string }, layer: number, x: number, y: number, rot = 0) => {
+				if (failPlace) {
+					failPlace = false;
+					return undefined;
+				}
+				return device?.uuid ? placeComponent(layer, x, y, rot) : undefined;
+			},
 		},
+		lib_LibrariesList: { getSystemLibraryUuid: async () => 'mock-system-lib' },
+		lib_Device: { searchByProperties: async (q: { supplierId?: string }) => (q.supplierId === 'C1525' ? [{ uuid: 'mock-c1525', name: '100nF 0402' }] : []) },
 		pcb_PrimitivePad: { getAll: async () => freePads },
 		pcb_PrimitivePour: { getAll: async () => pours },
 		pcb_PrimitiveFill: { getAll: async () => fills },
 		pcb_SelectControl: {
-			getAllSelectedPrimitives: async () => lines.filter((l) => selectedNet && (l.getState_Net as () => string)() === selectedNet),
+			getAllSelectedPrimitives: async () => baseLines.filter((l) => selectedNet && (l.getState_Net as () => string)() === selectedNet),
 			doSelectPrimitives: async () => true,
 		},
 		pcb_Document: {
 			navigateToRegion: async (l: number, r: number, t: number, b: number) => {
 				navigations.push([l, r, t, b]);
+				return true;
+			},
+			beginCommandGroup: async (name?: string) => {
+				groups.push(`begin:${name ?? ''}`);
+				mark = created.length;
+				return { groupId: `g${groups.length}` };
+			},
+			commitCommandGroup: async (id: string) => {
+				groups.push(`commit:${id}`);
+				mark = -1;
+				publish('returnscope/change', { type: 'add' });
+				return true;
+			},
+			rollbackCommandGroup: async (id: string) => {
+				groups.push(`rollback:${id}`);
+				if (mark >= 0) created.splice(mark);
+				mark = -1;
 				return true;
 			},
 		},
@@ -149,5 +214,9 @@ export function makeMockEda(board: BoardModel): MockHost {
 		},
 		navigations,
 		created,
+		groups,
+		failNextPlace: () => {
+			failPlace = true;
+		},
 	};
 }

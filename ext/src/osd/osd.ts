@@ -22,6 +22,7 @@ import { ImageLayer } from './image.ts';
 import { Overlay } from './overlay.ts';
 import { PcbView } from './view.ts';
 import { Hud, type HudCallbacks, type HudState, type OsdMode } from './hud.ts';
+import { writeFixes } from './writeback.ts';
 
 const EVT_SELECT = 'returnscope-osd-select';
 const EVT_CHANGE = 'returnscope-osd-change';
@@ -144,7 +145,7 @@ export class Osd {
 	state: HudState = {
 		net: '', analysis: null, plane: 0, freqIdx: FREQS.length - 1, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false,
 		message: '', notice: '', boardWarn: '', precheck: null, drawInfo: '',
-		fix: { available: false, busy: false, report: null, preview: false },
+		fix: { available: false, busy: false, report: null, preview: false, writing: false },
 		scan: { busy: false, done: 0, total: 0, current: '', rows: null, show: true, stale: false },
 	};
 
@@ -239,6 +240,7 @@ export class Osd {
 			onClose: () => void this.disable(),
 			onDemo: () => this.opts.openDemo?.(),
 			onCopyFixes: () => this.copyFixes(),
+			onWriteFixes: () => this.writeBack(),
 			onClassCycle: (net) => {
 				nextClass(net);
 				try {
@@ -786,7 +788,8 @@ export class Osd {
 
 	private clearFix(): void {
 		this.fixSeq++;
-		this.state.fix = { available: false, busy: false, report: null, preview: false };
+		// 写入过程中编辑器的改板事件会触发重读：保留"写入中"，按钮不被提前放开
+		this.state.fix = { available: false, busy: false, report: null, preview: false, writing: this.state.fix.writing };
 		this.overlay?.setFixes(null);
 	}
 
@@ -886,6 +889,40 @@ export class Osd {
 	}
 
 	/** 复制放置清单：优先用剪贴板接口，不可用时退回 execCommand */
+	/** 写回工程：确认后放置建议的电容与过孔（一个命令组，一次撤销全部撤掉），再重新读板复算 */
+	private async writeBack(): Promise<void> {
+		const r = this.state.fix.report;
+		if (!this.enabled || !r || !r.fixes.length || this.state.fix.writing) return;
+		const caps = r.fixes.filter((f) => f.kind === 'cap').length;
+		const vias = r.fixes.length - caps + r.fixes.reduce((n, f) => n + (f.kind === 'cap' ? f.vias.length : 0), 0);
+		const what = [caps ? `${caps} 颗 0402 100nF 电容` : '', vias ? `${vias} 个过孔` : ''].filter(Boolean).join('、');
+		const ok = await confirmDialog(`将在 ${r.net} 的问题位置旁放置 ${what}（位置与两脚网络见"复制清单"）。\n写入后整组可以用一次撤销（Ctrl+Z）撤掉。`, '回流透视：写进工程');
+		if (!ok || !this.enabled) return;
+		const sid = this.sid;
+		const before = r.before;
+		this.state.fix.writing = true;
+		this.render();
+		let rep;
+		try {
+			rep = await writeFixes(r.fixes);
+		}
+		finally {
+			this.state.fix.writing = false;
+		}
+		if (sid !== this.sid) return;
+		if (rep.error) {
+			this.state.message = `写入失败：${rep.error}`;
+			this.render();
+			return;
+		}
+		// 重新读板：板子变了会清掉旧的修复建议并复算当前网络
+		await this.reload(true);
+		if (sid !== this.sid) return;
+		const f2 = (v: number | undefined): string => (v === undefined || !Number.isFinite(v) ? '—' : v.toFixed(2));
+		this.state.message = `已写入 ${[rep.caps ? `电容 ${rep.designators.join('、')}` : '', rep.vias ? `${rep.vias} 个过孔` : ''].filter(Boolean).join('、')}；复算附加电感 ${f2(before)} → ${f2(this.analysis?.metrics.deltaLnH)} nH。不满意可以撤销（Ctrl+Z）`;
+		this.render();
+	}
+
 	private async copyFixes(): Promise<boolean> {
 		const text = this.fixListText();
 		if (!text) return false;
@@ -936,4 +973,18 @@ export function precheckOf(board: BoardModel, warnings: string[]): HudState['pre
 function docIdOf(doc: unknown): string {
 	const d = doc as { uuid?: unknown; tabId?: unknown } | undefined;
 	return String(d?.uuid ?? d?.tabId ?? '');
+}
+
+/** 宿主确认框（没有对话框接口时视为确认，供模拟宿主与调试用） */
+function confirmDialog(content: string, title: string): Promise<boolean> {
+	const dlg = (globalThis as unknown as { eda?: { sys_Dialog?: { showConfirmationMessage?: (c: string, t?: string, ok?: string, cancel?: string, cb?: (main: boolean) => void) => void } } }).eda?.sys_Dialog;
+	if (!dlg?.showConfirmationMessage) return Promise.resolve(true);
+	return new Promise((resolve) => {
+		try {
+			dlg.showConfirmationMessage!(content, title, '写进工程', '取消', (main) => resolve(!!main));
+		}
+		catch {
+			resolve(false);
+		}
+	});
 }

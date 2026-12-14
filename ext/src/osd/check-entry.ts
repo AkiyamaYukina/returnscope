@@ -329,6 +329,16 @@ async function main(): Promise<void> {
 		const prev = shadowQ('[data-k="prevTag"]')?.textContent ?? '';
 		check('修复建议：可复制放置清单（补什么、坐标、两脚接什么），预览标明是模拟', !!copyBtn && !copyBtn.hidden && /0402 100nF/.test(text) && /GND \(/.test(text) && /模拟/.test(prev), { prev, text: text.split('\n').slice(0, 3).join(' / ') });
 
+		// 写进工程：模拟宿主没有确认框，按已确认处理
+		const wbtn = shadowQ('[data-k="writeFix"]') as HTMLButtonElement | null;
+		const wShown = !!wbtn && !wbtn.hidden;
+		const dlBefore = osd.state.fix.report?.before;
+		wbtn?.click();
+		await until(() => /已写入|写入失败/.test(osd.state.message), 8000);
+		const wMsg = osd.state.message;
+		const dlAfter = osd.state.analysis?.metrics.deltaLnH;
+		check('写进工程：放置电容与过孔（一个命令组），重新读板复算，ΔL 下降', wShown && /已写入/.test(wMsg) && (m.groups as string[]).some((g) => g.startsWith('commit')) && dlBefore !== undefined && dlAfter !== undefined && dlAfter < dlBefore - 0.3, { wMsg, groups: m.groups, dlBefore, dlAfter });
+
 		await osd.checkBoard();
 		const probs = (hudOf(osd) as Any).problemNets(osd.state) as string[];
 		hudOf(osd).toggle('board', true);
@@ -360,7 +370,7 @@ async function main(): Promise<void> {
 		const a = analyzeNet(demoBoard(), 'DATA', { maxNodes: 64 });
 		const rows: ScanRow[] = [];
 		for (let k = 0; k < 75; k++) rows.push({ net: `NET_${k}`, ok: true, deltaLnH: (k * 0.137) % 3, detourMm: k % 9, high: k % 3 === 0 ? 1 : 0, medium: 0, low: 0, top: `第 ${k} 条`, spots: [], ms: 10 });
-		const state: HudState = { net: 'DATA', analysis: a, plane: 0, freqIdx: 6, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', notice: '', boardWarn: '', precheck: null, drawInfo: '', fix: { available: false, busy: false, report: null, preview: false }, scan: { busy: true, done: 40, total: 75, current: 'X', rows: rows.slice(0, 40), show: true, stale: false } };
+		const state: HudState = { net: 'DATA', analysis: a, plane: 0, freqIdx: 6, mode: 'overlay', transparency: 25, animate: true, legend: true, busy: false, message: '', notice: '', boardWarn: '', precheck: null, drawInfo: '', fix: { available: false, busy: false, report: null, preview: false, writing: false }, scan: { busy: true, done: 40, total: 75, current: 'X', rows: rows.slice(0, 40), show: true, stale: false } };
 		const hud = new Hud(cb);
 		const f = pcbFrame()!;
 		hud.mount(f.parentElement!, f.getBoundingClientRect());
