@@ -18,7 +18,7 @@
 
 ## 三步上手
 
-1. 下载 [Releases](https://github.com/AkiyamaYukina/returnscope/releases) 里的 `returnscope_v0.4.0.eext`（或按下面"快速开始"自己构建），在嘉立创EDA 专业版里 **高级 → 扩展管理器 → 导入**。菜单默认在"高级"下，在扩展管理器里勾选"显示在顶部菜单"后出现在顶部菜单栏。
+1. 下载 [Releases](https://github.com/AkiyamaYukina/returnscope/releases) 里的 `returnscope_v0.5.0.eext`（或按下面"快速开始"自己构建），在嘉立创EDA 专业版里 **高级 → 扩展管理器 → 导入**。菜单默认在"高级"下，在扩展管理器里勾选"显示在顶部菜单"后出现在顶部菜单栏。
 2. 打开一个 PCB，点 **回流透视 → 画布叠加显示（OSD）开/关**。
 3. 在画布上点一条走线：回流直接画在 PCB 上，控制条给出一句话结论和改法。点控制条上的"体检"可以把整块板查一遍。
 
@@ -76,7 +76,7 @@ npm --prefix ext run build:panel
 npm --prefix ext run build
 ```
 
-生成 `ext/build/dist/returnscope_v0.4.0.eext`。在嘉立创EDA 专业版中：**高级 → 扩展管理器 → 导入**，选择该文件。打开一个 PCB 后：
+生成 `ext/build/dist/returnscope_v0.5.0.eext`。在嘉立创EDA 专业版中：**高级 → 扩展管理器 → 导入**，选择该文件。打开一个 PCB 后：
 
 - 顶部菜单 **回流透视 → 画布叠加显示（OSD）开/关**：在画布上点选走线，回流分布直接画在板子上；左上角的控制条可调频率、透明度、参考平面，可查看问题并定位。
 - 顶部菜单 **回流透视 → 打开回流透视面板**：独立窗口的详细视图。
@@ -110,7 +110,7 @@ node cli/returnscope.ts 我的板.epro2 --json out.json --fail-on bad
 把工程文件放进仓库，在工作流里加一步：
 
 ```yaml
-- uses: AkiyamaYukina/returnscope@v0.4.0
+- uses: AkiyamaYukina/returnscope@v0.5.0
   with:
     project: hardware/我的板.epro2
     fail-on: bad        # 有"较差"网络时让检查失败；warn 更严，none 只出报告

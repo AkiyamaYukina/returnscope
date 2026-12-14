@@ -9,7 +9,7 @@ import { heatBitmap, logoMark } from '../core/src/viz.ts';
 import { DEFAULT_WAVE, SPECTRUM_TIP_JS, emissionSpectrum, fmtCurrent, spectrumSvg, spectrumTableHtml, spectrumVerdict, type Waveform } from '../core/src/spectrum.ts';
 import { encodePng } from './png.ts';
 
-export const TOOL = { name: 'returnscope', version: '0.4.0' };
+export const TOOL = { name: 'returnscope', version: '0.5.0' };
 
 export interface IssueRow {
 	kind: string;

@@ -2,7 +2,7 @@
 	"name": "returnscope",
 	"private": true,
 	"type": "module",
-	"version": "0.1.0",
+	"version": "0.5.0",
 	"description": "回流透视 ReturnScope：PCB 回流电流实时仿真插件（嘉立创EDA）",
 	"license": "Apache-2.0",
 	"engines": {
